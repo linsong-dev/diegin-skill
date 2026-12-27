@@ -10,17 +10,16 @@
 </p>
 
 <p align="center">
-  [![EN](https://img.shields.io/badge/EN-README-blue)](README.en.md) | [![中文](https://img.shields.io/badge/中文-README-red)](README.md) | <a href="https://github.com/linsong-dev/diegin-skill/blob/main/LICENSE">
-    <img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License">
-  </a>
-  <img src="https://img.shields.io/badge/version-3.9.11-brightgreen" alt="Version">
-  <img src="https://img.shields.io/badge/python-3.12+-orange" alt="Python">
+  <a href="README.en.md"><img src="https://img.shields.io/badge/EN-README-blue" alt="English README"></a> | <a href="README.md"><img src="https://img.shields.io/badge/%E4%B8%AD%E6%96%87-README-red" alt="中文 README"></a> |
+  <a href="https://github.com/linsong-dev/diegin-skill/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License"></a>
+  <img src="https://img.shields.io/badge/version-3.10.45-brightgreen" alt="Version">
+  <img src="https://img.shields.io/badge/python-3.10%2B-orange" alt="Python">
   <img src="https://img.shields.io/badge/Codex-ready-purple" alt="Codex">
 </p>
 
 ---
 
-## 与 Shalou 的关系（v3.9.7 起：非自包含）
+## 与 Shalou 的关系（非自包含）
 
 - 迭进与 Shalou 是**两个独立插件/仓库**（`diegin-skill` / `shalou`）。
 - 迭进不内置 Shalou；运行时通过 venv 安装的 shalou 包调用（全机唯一代码副本）。
@@ -39,7 +38,7 @@
 
 ## 架构
 
-`
+```
 用户操作 → [恒常门·持存] 入口恢复检查（恢复前用户确认）
          → [预策·汇] 汇集输出 + task_id
          → [去伪存真] 验证信息真实性（P0 无条件优先）
@@ -52,14 +51,14 @@
          → [止观·完形律] 封存本轮（四态 + 只读快照）
          → [守三·深度] 离线复盘（连续3轮≥2阻断→应急）
          → [自照镜·方向之镜] 自照报告→勇气信号×0.6→P6 静默影响
-`
+```
 
 ## 核心文件
 
 | 文件 | 作用 |
 |:-----|:------|
 | engine/evo/main.py | 统一入口 + 定期维护 |
-| engine/evo/rule_engine.py | 规则引擎（235 条规则（active 42），CRUD + 匹配 + RULE-GUARD 触发写入门） |
+| engine/evo/rule_engine.py | 规则加载、匹配、去重、归档与写入门禁 |
 | engine/evo/tracker.py | 行为追踪（一二不过三连锁、守三攻七循环） |
 | engine/evo/arbiter.py | 预策仲裁器（P0-P6 优先级裁决；P6 调权±0.3/单轮±0.1） |
 | engine/evo/pacemaker.py | 缓急律·节奏工具（九章已移除，保留宕机分流/cron） |
@@ -69,7 +68,7 @@
 | engine/evo/constancy.py | 恒常门·持存（task_id 生命周期/嵌套≤3/30天快照） |
 | engine/evo/self_mirror.py | 自照镜·方向之镜（勇气信号×0.6/P6 静默影响） |
 | engine/evo/dashboard.py | 健康度仪表盘 |
-| engine/shalou/ | Shalou 语义记忆引擎 |
+| 外置 shalou 包 | 通过 venv 安装，不在 diegin/engine 内置 |
 | references/whitepaper.md | AI 自我进化系统白皮书 v1.0（律令九章方法论） |
 
 ## 律令九章（四律三门一锁一镜）
@@ -103,7 +102,7 @@
 > **认知顺序用于学习与叙事；运行时主导权由预策律 P0-P6 决定。两个维度不同，互不冲突。**
 > **缓急律已从九章移除，降级为宕机时段/批处理的节奏工具（不入 P3）。**
 
-## 攻七强化（v3.8）
+## 攻七强化
 
 验证过的正确做法 → **及时推荐 → 优先选用 → 快速泛化 → 采纳反馈**：
 
@@ -113,36 +112,35 @@
 - **反馈闭环**：工具成功自动采纳（置信度+0.5）；否决 ×0.7
 - **质量护栏**：`audit_patterns` / `audit_staging` / `audit_evidence` 防空壳与假数据再生
 
-## 实战案例（2026-08-10 / 2026-08-21 实测）
-
-- **举一反三 ×2 当日 71/74 次命中、零误伤**：08-09 入库的 2 条跨域泛化规则（`pat_rule_pat_manual_ps1_chinese_bom` / `pat_rule_pat_manual_backup_before_remove`）08-10 即在实战中触发 71/74 次，人工复核 boundary 明确、无误伤，按裁决保留并正式发布。
-- **image_url 守三 11 次审计**：同一会话内 view_image 连发触发「一二不过三」，`self_error_image_url` 从 archived 升级 critical 复活，当日 11 次命中全部走 audit（熔断期行为），按计划 ≈08-17 复查，无复发可人工 reset。
-- **乱码根因修复**：PS5.1 ↔ Python 管道中文乱码（`$OutputEncoding` 默认 US-ASCII、`[Console]::OutputEncoding` 默认 GBK）导致 prompt 入库变 `?`、pre_reply JSON 解析失败 → 强制 UTF-8 + 质量门正则惰性量词修复；7 个被拒的攻七模式恢复提升，经验沉淀管线卡死闭环。
-- **攻七规则当日 auto_adopt**：08-09 入库的攻七规则（`pat_manual_doc_writeback_verify` ×4、`pat_manual_new_tool_smoke` ×1）08-10 实战当日自动采纳（置信度 +0.5），「入库 → 实战 → 采纳」闭环 24 小时内跑通。
-- **恒常门跨对话恢复 v3.9.10 持续实证（2026-08-21）**：推广任务跨多次对话恢复执行（resume_count 7），241 个恒常门任务全部可跨会话续接，三件套（目标/完成标准/待办）注入即续，恢复率从 0 起步持续累积。
-- **质量基线 v3.9.10（2026-08-21 实测）**：249 条规则三库一致（JSON/Shalou/运行时）、死规则 0、空壳模式 0、假证据 0、引擎自检 failed_checks 全绿、test_all 32/32 通过。
 ## 快速开始
 ### 环境要求
-- Python 3.12+
-- Codex 桌面版（v3.0+，26.x 已内置迭进钩子支持）
+- Python 3.10+
+- 支持插件与 Hooks 的 Codex 桌面版
 - PowerShell 5.1+
 
-### 安装
-**方式一：一键部署（推荐）**
-`powershell
+### 发布版安装（推荐）
+
+前往 [GitHub Releases](https://github.com/linsong-dev/diegin-skill/releases) 下载运行基座 ZIP 和对应 `.sha256`，校验后在解压目录执行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install\install.ps1 -CodexHome "$HOME\.codex"
+```
+
+**源码方式：一键部署**
+```powershell
 git clone https://github.com/linsong-dev/diegin-skill.git
 cd Diegin
 powershell -ExecutionPolicy Bypass -File deploy/deploy.ps1
-`
+```
 一键部署会自动：部署引擎与钩子到 `%USERPROFILE%\.codex\diegin\`、合并钩子配置到 `%USERPROFILE%\.codex\hooks.json`、注册插件。
 依赖（numpy）请手动安装：`pip install numpy`。
 
-**方式二：手动安装**
-`powershell
+**源码方式：手动安装**
+```powershell
 git clone https://github.com/linsong-dev/diegin-skill.git
 cd Diegin
 pip install numpy
-`
+```
 
 ### 注册钩子（手动方式）
 将 `deploy/hooks-template.json` 合并到 `%USERPROFILE%/.codex/hooks.json`（钩子脚本会自动从 `%USERPROFILE%/.codex/diegin/hooks/` 加载），重启 Codex。
@@ -151,11 +149,11 @@ pip install numpy
 在 Codex 对话中输入 接入迭进 或 dgen on。
 
 ### 验证
-`powershell
+```powershell
 cd engine
 python test_all.py --verbose
-`
-预期输出：结果: 32/32 通过 (0 失败)
+```
+预期输出：全部通过（0 失败；具体用例数以当前版本输出为准）
 
 ## 快速使用
 
@@ -176,17 +174,16 @@ downtime_end   = "06:00"
 
 [evidence_vault]
 quarterly_falsification_enabled = true
-`
+```
 
 ## 项目结构
 
-`
+```
 diegin/
 ├── engine/           Python 引擎
 │   ├── call_diegin.py    CLI 入口
-│   ├── test_all.py       32 个端到端测试
-│   ├── evo/              律令九章引擎（含恒常门/自照镜）
-│   └── shalou/           Shalou 语义记忆引擎
+│   ├── test_all.py       端到端测试套件
+│   └── evo/              律令九章引擎（含恒常门/自照镜）
 ├── hooks/             PowerShell 钩子（全域常驻）
 ├── config/            路由配置
 ├── assets/            Logo 等资源

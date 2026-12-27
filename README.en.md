@@ -10,12 +10,10 @@
 </p>
 
 <p align="center">
-  [![中文](https://img.shields.io/badge/中文-README-red)](README.md) | [![EN](https://img.shields.io/badge/EN-README-blue)](README.en.md) |
-  <a href="https://github.com/linsong-dev/diegin-skill/blob/main/LICENSE">
-    <img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License">
-  </a>
-  <img src="https://img.shields.io/badge/version-3.9.11-brightgreen" alt="Version">
-  <img src="https://img.shields.io/badge/python-3.12+-orange" alt="Python">
+  <a href="README.md"><img src="https://img.shields.io/badge/%E4%B8%AD%E6%96%87-README-red" alt="中文 README"></a> | <a href="README.en.md"><img src="https://img.shields.io/badge/EN-README-blue" alt="English README"></a> |
+  <a href="https://github.com/linsong-dev/diegin-skill/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License"></a>
+  <img src="https://img.shields.io/badge/version-3.10.45-brightgreen" alt="Version">
+  <img src="https://img.shields.io/badge/python-3.10%2B-orange" alt="Python">
   <img src="https://img.shields.io/badge/Codex-ready-purple" alt="Codex">
 </p>
 
@@ -51,7 +49,7 @@ User action → [Constancy Gate · Persistence] entry resume check (user confirm
 | File | Role |
 |:-----|:-----|
 | engine/evo/main.py | Unified entry + scheduled maintenance |
-| engine/evo/rule_engine.py | Rule engine (235 rules, 42 active; CRUD + matching + RULE-GUARD) |
+| engine/evo/rule_engine.py | Rule loading, matching, deduplication, archival, and write gates |
 | engine/evo/tracker.py | Behavior tracking (One-Two-No-Three chain, Shou-san/Gong-qi loop) |
 | engine/evo/arbiter.py | Pre-strategy arbiter (P0–P6; P6 weight ±0.3 / ±0.1 per round) |
 | engine/evo/pacemaker.py | Pacemaker (removed from Nine Chapters; kept for downtime/cron) |
@@ -61,7 +59,7 @@ User action → [Constancy Gate · Persistence] entry resume check (user confirm
 | engine/evo/constancy.py | Constancy Gate · Persistence (task_id lifecycle / nesting≤3 / 30-day snapshots) |
 | engine/evo/self_mirror.py | Self-Mirror · Direction (courage signal ×0.6 / P6 silent influence) |
 | engine/evo/dashboard.py | Health dashboard |
-| engine/shalou/ | Shalou semantic memory engine |
+| External shalou package | Installed in the venv; not bundled under diegin/engine |
 
 ## The Nine Chapters (Four Laws · Three Gates · One Lock · One Mirror)
 
@@ -94,7 +92,7 @@ User action → [Constancy Gate · Persistence] entry resume check (user confirm
 > **Cognitive order is for learning and narrative; runtime control is decided by the Pre-strategy Law P0–P6. The two dimensions do not conflict.**
 > **Pacemaker was removed from the Nine Chapters; it remains as a downtime/cron rhythm tool (no longer at P3).**
 
-## Gong-qi Reinforcement (v3.8)
+## Gong-qi Reinforcement
 
 Verified good practices → **recommended in time → preferred → generalized fast → adoption feedback**:
 
@@ -104,22 +102,22 @@ Verified good practices → **recommended in time → preferred → generalized 
 - **Feedback loop**: successful tool use auto-adopts (confidence +0.5); veto ×0.7
 - **Quality guardrails**: `audit_patterns` / `audit_staging` / `audit_evidence` prevent hollow patterns and fake data
 
-## Real-World Cases (verified 2026-08-10)
-
-- **Generalization ×2 with 71/74 hits and zero false positives on day one**: two cross-domain rules shipped on 08-09 (`pat_rule_pat_manual_ps1_chinese_bom` / `pat_rule_pat_manual_backup_before_remove`) fired 71/74 times in production on 08-10; manual review confirmed clear boundaries and no false positives, so they were kept and officially released.
-- **image_url Shou-san with 11 audit hits**: repeated `view_image` calls in one session triggered One-Two-No-Three; `self_error_image_url` was revived from archived to critical. All 11 hits that day went through audit (circuit-breaker behavior). Review scheduled ≈08-17; if no recurrence, strikes can be reset manually.
-- **Mojibake root-cause fix**: Chinese garbled through the PS5.1 ↔ Python pipeline (`$OutputEncoding` defaults to US-ASCII, `[Console]::OutputEncoding` to GBK), corrupting stored prompts and breaking pre_reply JSON parsing → forced UTF-8 + lazy-quantifier fix in the quality gate; 7 rejected Gong-qi patterns were restored and the stuck experience-distillation pipeline was unblocked.
-- **Same-day auto_adopt of Gong-qi rules**: Gong-qi rules shipped on 08-09 (`pat_manual_doc_writeback_verify` ×4, `pat_manual_new_tool_smoke` ×1) were auto-adopted in production on 08-10 (confidence +0.5) — the "ship → production → adopt" loop completed within 24 hours.
-
 ## Quick Start
 
 ### Requirements
-- Python 3.12+
-- Codex desktop (v3.0+; 26.x already ships Diegin hook support)
+- Python 3.10+
+- Codex desktop with plugin and hook support
 - PowerShell 5.1+ (Windows)
 
-### Install
-**Option 1: One-click deploy (recommended)**
+### Release installation (recommended)
+
+Download the runtime base ZIP and matching `.sha256` from [GitHub Releases](https://github.com/linsong-dev/diegin-skill/releases), verify it, then run from the extracted directory:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install\install.ps1 -CodexHome "$HOME\.codex"
+```
+
+**Source option: one-click deployment**
 ```powershell
 git clone https://github.com/linsong-dev/diegin-skill.git
 cd Diegin
@@ -128,7 +126,7 @@ powershell -ExecutionPolicy Bypass -File deploy/deploy.ps1
 Deploys engine + hooks to `%USERPROFILE%/.codex/diegin/`, merges hook config into `%USERPROFILE%/.codex/hooks.json`, and registers the plugin.
 Dependency (numpy) still needs a manual `pip install numpy`.
 
-**Option 2: Manual install**
+**Source option: manual installation**
 ```powershell
 git clone https://github.com/linsong-dev/diegin-skill.git
 cd Diegin
@@ -146,7 +144,7 @@ In a Codex conversation, enter `接入迭进` or `dgen on`.
 cd engine
 python test_all.py --verbose
 ```
-Expected output: `结果: 32/32 通过 (0 失败)`
+Expected output: all tests passed (0 failures; the exact case count depends on the installed version).
 
 ## Quick Usage
 
@@ -175,9 +173,8 @@ quarterly_falsification_enabled = true
 diegin/
 ├── engine/           Python engine
 │   ├── call_diegin.py    CLI entry
-│   ├── test_all.py       32 end-to-end tests
-│   ├── evo/              nine-chapter engine (incl. constancy / self-mirror)-principle engine
-│   └── shalou/           Shalou semantic memory engine
+│   ├── test_all.py       end-to-end test suite
+│   └── evo/              Nine-chapter engine (incl. Constancy / Self-Mirror)
 ├── hooks/             PowerShell hooks (always-on)
 ├── config/            Routing config
 ├── assets/            Logo and assets
