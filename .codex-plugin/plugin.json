@@ -1,0 +1,41 @@
+{
+  "name": "diegin",
+  "version": "3.10.45+codex.20261003114638",
+  "description": "迭进·DGEN — AI 全域常驻自我迭代进化系统",
+  "author": {
+    "name": "linsong-dev",
+    "email": "linsong.dev@gmail.com",
+    "url": "https://github.com/linsong-dev"
+  },
+  "homepage": "https://github.com/linsong-dev/diegin-skill",
+  "repository": "https://github.com/linsong-dev/diegin-skill",
+  "license": "Apache-2.0",
+  "keywords": [
+    "diegin",
+    "dgen",
+    "ai-evolution",
+    "cognitive-framework",
+    "自我进化",
+    "迭进"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "迭进·DGEN",
+    "shortDescription": "AI 全域常驻自我迭代进化系统",
+    "longDescription": "基于迭进+沙漏(Shalou)统一体系（律令九章+第十章持行：四律三门一锁一镜+持行。行知·攻七 / 省知·守三 / 裁决律·预策 / 完形·止观；通变·举一反三 / 真伪·去伪存真 / 恒常·持存；三错锁·一二不过三；自照镜；持行·律令章），使 AI 具备自主纠错、自主强化、自主记忆、自主进化的能力。",
+    "developerName": "linsong-dev",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/linsong-dev/diegin-skill",
+    "privacyPolicyURL": "https://github.com/linsong-dev/diegin-skill",
+    "termsOfServiceURL": "https://github.com/linsong-dev/diegin-skill",
+    "defaultPrompt": [
+      "使用迭进进行AI自我进化"
+    ],
+    "brandColor": "#1a1a2e"
+  }
+}

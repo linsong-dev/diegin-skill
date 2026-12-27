@@ -1,0 +1,51 @@
+# ============================================
+# Diegin Engine Configuration
+# ============================================
+
+[pacemaker]
+# Downtime schedule (24h format HH:MM)
+downtime_start = "23:00"
+downtime_end   = "06:00"
+# DS(DeepSeek) 高峰时段（北京时间）：高峰=贵/易超时→该省则省；空闲=便宜/快→该用则用
+# 2026-08-20 用户拍板：高峰 09:00-12:00 & 14:00-18:00，其余为空闲时段
+ds_peak_windows = ["09:00-12:00", "14:00-18:00"]
+
+[evidence_vault]
+quarterly_falsification_enabled = true
+
+[token_guard]
+# Percentage is relative to model_auto_compact_token_limit (currently 750000).
+# The handoff prompt is emitted once at this threshold; 100% is auto compaction.
+handoff_pct = 90.0
+handoff_enabled = true
+
+[maintenance]
+# [W1-G 2026-10-04 全去时间化] 轮次/条数口径。
+# [ACC-OPS-127 2026-10-14] 刻度约定：**40 轮 ≈ 1 日**（与 `due_tasks.DUE_ROUNDS`、`staging_max_rounds` 同源运维实操刻度）；
+#   轮次不可判时保守跳过，不退化到日历。
+# 换算口径见 W0-4：1 轮 ≈ 50s，仅用于设定默认阈值，不作运行时判据。
+[maintenance.rounds]
+staging_max_rounds = 40
+cached_max_rounds = 40
+quarterly_falsification_rounds = 500   # [ACC-OPS-122] 季度证伪触发窗（**轮次**；原为墙钟季度 `YYYY-Qn`）
+strike_ttl_rounds = 40
+failure_ttl_rounds = 40
+archived_retention_count = 1000
+archived_retention_rounds = 200
+rule_half_life_rounds = 40
+deprecating_retention_rounds = 80
+cycle_decay_rounds = 120
+cycle_archive_rounds = 40
+closure_retention_rounds = 80
+closure_open_rounds = 20
+
+# ============================================
+# [v1.3.1 S8-06 · 报告 I-07] P1 诊断协议（三错锁通道）—— **声明性真源**
+#   消费点：engine/evo/p1_diag.py::protocol()/diagnose()；配置校验 C28/C29（engine/evo/config_check.py）。
+#   边界：真正执行阻断的是受保护钩子（hooks/*.ps1，仅人工显式执行）；本块是引擎侧可判读的同一口径。
+# ============================================
+[p1_diagnostics]
+override_release_on_fix_verified = true   # fix_status=verified ⇒ 该 override 不再阻断（I-07 整改条件）
+readonly_exempt_enabled = true            # 只读/审计类命令豁免（白名单载体见下一键）
+readonly_exempt_file = "var/state/readonly_exempt.json"
+diagnostic_marker = "[P1-DIAG]"           # 诊断行标记（便于听证与日志检索）

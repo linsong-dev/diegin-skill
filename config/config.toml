@@ -1,0 +1,40 @@
+# Diegin 配置模板（公开版）
+# 注意：用户级配置（notify / marketplaces / plugins / mcp_servers / projects / desktop / windows /
+#       model_providers / 个人绝对路径）属于本机环境，一律不要提交到公开仓库。
+# 本机实际配置请放在运行版 config.toml；checkpush sync 不会覆盖本模板。
+
+disable_response_storage = true
+model_reasoning_effort = "high"
+
+[features]
+hooks = true
+memories = true
+
+# P3-10 维护任务实现参数；运行刻度统一使用轮次/条数。
+[maintenance]
+# 维护任务（2026-09-15 收口：原为独立计划任务，现由 diegin_cron JOBS 单点驱动）
+# 独立闸门 G1-G4（2026-09-24 外部复核落地）：调度对账 / 测试自足性 / 产出非空性 / 文档-运行对账
+# [2026-10-18] 文档完整性（三份 v1.3.4 真源：迭进=唯一开发真源；沙漏/手册=真源引用）。
+#   判据实体（真源校验.py）在 %DEV_ROOT%\文档\，仓内只有 bin 薄包装 ⇒ 此处只登记间隔。
+
+# [ACC-OPS-047 2026-09-24] 路径用 TOML 字面串（单引号）：
+#   原为基本串 "C:\path\..."，而基本串会处理转义 ⇒ `\项` 是非法转义 ⇒ **整个文件解析失败**。
+#   而 diegin_cron._read_config 以 `except Exception: pass` 静默吞掉 ⇒ 全部 [cron] 配置失效、
+#   无声回落到硬编码默认值（默认值恰好与配置相同，故故障长期不可见）。独立闸门 G1 已加 config_parses 判据。
+digest_snapshot_script = '%DEV_ROOT%\文档\_snapshot_digest.ps1'
+# [B1 2026-10-05] 沙漏 memory.db 快照（轮次驱动，零定时器；刻度见 due_tasks.DUE_ROUNDS["shalou_backup"]）
+shalou_backup_dir = '%DEV_ROOT%\备份\shalou'
+shalou_backup_keep = 7
+shalou_backup_archive_keep = 7
+# 自动清理默认启用；维护只做 active -> dormant 软休眠和历史归档，不物理删除记忆。
+shalou_maintenance_apply = true
+state_cleanup_apply = true
+shalou_compaction_apply = true
+
+[maintenance.rounds]
+staging_max_rounds = 40
+cached_max_rounds = 40
+failure_ttl_rounds = 40
+strike_ttl_rounds = 40
+archived_retention_count = 1000
+archived_retention_rounds = 200
