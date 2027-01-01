@@ -59,8 +59,7 @@ _DEV_ROOT = (os.environ.get("DGEN_DEV_ROOT") or os.environ.get("DEV_ROOT")
 _SRC_CFG = os.path.join(_REPO_ROOT, "engine", "config", "config.toml")
 _RT_CFG = os.path.join(_CODEX_HOME, "diegin", "engine", "config", "config.toml")
 _SHALOU_CORE = os.path.join(_CODEX_HOME, "shalou", "engine", "shalou", "core.py")
-_CHAIN_AUDIT = os.path.join(os.path.dirname(_CODEX_HOME), "UI全自动交易链",
-                            "00_入口", "链审计_迭进.py")
+_CHAIN_AUDIT = os.environ.get("DGEN_CHAIN_AUDIT_TOOL", "")
 
 # [ACC-OPS-046 2026-09-24] 测试自足性的**可验证开关**（供独立闸门 G2 使用）：
 #   套件必须在「夜间提示开启/关闭」两种模拟状态下给出**相同**结论，否则说明用例依赖环境状态。
@@ -943,7 +942,7 @@ def test_constancy_goal_gate():
             ("1修闸门\n2补测试", "steps>=2"),
             ("1 改闸门，然后补回归锁", "step+seq"),
             ("按 A 方案加闸门，完成后出交付件", "strong"),
-            ("继续 goal_20261231_15to50", "continue"),
+            ("继续 goal_demo_20260101_1to2", "continue"),
             ("A股资金增值目标: 2026-12-31 前 15万→50万", "goal+date")]
     c2 = True
     for _t, _r in _yes:
