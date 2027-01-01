@@ -54,8 +54,18 @@ _LIVE_WRITE_ROOTS: list[Path] = []
 _LIVE_WRITE_VIOLATIONS: list[str] = []
 _LIVE_WRITE_AUDIT_INSTALLED = False
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_SOURCE_DIEGIN_ROOT = _REPO_ROOT
-_SOURCE_SHALOU_ROOT = _REPO_ROOT.parent / "shalou"
+_SOURCE_DIEGIN_ROOT = Path(
+    os.environ.get(
+        "DGEN_TEST_SOURCE_ROOT",
+        _REPO_ROOT / ".test-isolation-source-guard-disabled",
+    )
+).resolve()
+_SOURCE_SHALOU_ROOT = Path(
+    os.environ.get(
+        "DGEN_TEST_SHALOU_SOURCE_ROOT",
+        _REPO_ROOT / ".test-isolation-shalou-guard-disabled",
+    )
+).resolve()
 
 
 def _coerce_audit_path(value) -> Path | None:

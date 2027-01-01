@@ -49,6 +49,10 @@ def _run_isolated_copy(args: list[str], capture_manager=None) -> int:
         env = os.environ.copy()
         env[_ISOLATED_ENV] = "1"
         env["DGEN_TEST_ALL_ISOLATED_COPY"] = "1"
+        env["DGEN_TEST_SOURCE_ROOT"] = str(_REPO_ROOT)
+        env["DGEN_TEST_SHALOU_SOURCE_ROOT"] = str(
+            _REPO_ROOT.parent / "shalou"
+        )
         env["TEMP"] = str(temp_root)
         env["TMP"] = str(temp_root)
         command = [sys.executable, "-m", "pytest", *args]
