@@ -429,13 +429,34 @@ function Test-DieginOverride {
                         $cbPath = Join-Path $script:stateDir "dgen_circuit_breaker.json"
                         if (Test-Path $cbPath) {
                             $cb = Get-Content $cbPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                            $circuitClosedNow = $false
                             if ($cb -and $cb.circuit -eq "open") {
                                 $cb.circuit = "closed"
                                 $cb | Add-Member -NotePropertyName closed_at -NotePropertyValue (Get-Date -Format "o") -Force
                                 $cb | Add-Member -NotePropertyName closed_reason -NotePropertyValue "override 已清空(对应错误类型 fix_status=verified)" -Force
-                                $cb.enforced_by = "(none) 已收口"
-                                [System.IO.File]::WriteAllText($cbPath, ($cb | ConvertTo-Json -Depth 6), $script:utf8NoBOM)
+                                $cb | Add-Member -NotePropertyName enforced_by -NotePropertyValue "(none) 已收口" -Force
+                                Write-AtomicFile -Path $cbPath -Content ($cb | ConvertTo-Json -Depth 6)
                                 Add-NoBOMLog -Path $auditLog -Message "$time [HOOK:OVERRIDE] CIRCUIT-CLOSED type=$($cb.error_type)"
+                            }
+                            $circuitClosedNow = [bool]($cb -and (
+                                [string]$cb.circuit -eq "closed" -or [string]$cb.closed_at
+                            ))
+                            # 自动收口也必须复位配套声明，避免 breaker=closed 而 mode 仍显示 audit。
+                            # 同时覆盖已有残留：只要看到的断路器已关闭，下一轮就把模式拉回 enforce。
+                            if ($circuitClosedNow) {
+                                $modePath = Join-Path $script:stateDir "dgen_enforcement_mode.json"
+                                if (Test-Path $modePath) {
+                                    $modeState = Get-Content $modePath -Raw -Encoding UTF8 | ConvertFrom-Json
+                                    if ($modeState -and [string]$modeState.mode -ne "enforce") {
+                                        $modeState | Add-Member -NotePropertyName previous_mode -NotePropertyValue ([string]$modeState.mode) -Force
+                                        $modeState | Add-Member -NotePropertyName mode -NotePropertyValue "enforce" -Force
+                                        $modeState | Add-Member -NotePropertyName reason -NotePropertyValue "熔断已关闭，模式声明同步复位为 enforce" -Force
+                                        $modeState | Add-Member -NotePropertyName reset_at -NotePropertyValue (Get-Date -Format "o") -Force
+                                        $modeState | Add-Member -NotePropertyName reset_by -NotePropertyValue "circuit_auto_close" -Force
+                                        Write-AtomicFile -Path $modePath -Content ($modeState | ConvertTo-Json -Depth 6)
+                                        Add-NoBOMLog -Path $auditLog -Message "$time [HOOK:OVERRIDE] MODE-RESET previous=$($modeState.previous_mode) current=enforce"
+                                    }
+                                }
                             }
                         }
                     } catch {}

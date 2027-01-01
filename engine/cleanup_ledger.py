@@ -38,6 +38,7 @@ def _walk_metrics(value, prefix="", counts=None, paths=None):
         if any(token in key for token in (
             "count", "before", "after", "planned", "applied", "moved",
             "archived", "promoted", "affected", "pinned",
+            "quarantined", "purged", "bytes", "size",
         )):
             counts[prefix] = value
     if isinstance(value, str) and any(token in key for token in (

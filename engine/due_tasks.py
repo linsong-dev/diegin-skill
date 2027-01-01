@@ -25,6 +25,7 @@ DUE_ROUNDS = {
     "deep_review":          10,   # ← 原 24h（应急路径另算）；[P1-1 2026-10-04] 对齐规范 §5.6「守三深度复盘 = 10 轮」
     "shalou_maintenance":   20,   # 自动清理：工具流水条数封顶 + 记忆衰减（软休眠）
     "state_cleanup":        20,   # 自动清理：已休眠且验证通过的三错锁移入历史归档
+    "housekeeping":         20,   # 自动清理：仅隔离 var/tmp 超龄临时件；状态/备份只报告
     "shalou_compaction":    40,   # 自动清理：精确去重 + 沉淀 + 空间轮次压缩
     "shalou_backup":        40,   # ← [B1 2026-10-05] Shalou memory.db 全量快照（轮次口径；原拟「每日」）
 }
@@ -38,7 +39,7 @@ ON_DEMAND_ONLY = ("gates", "sync_guard", "proc_audit", "doc_truth")
 # 兼容旧导入名；新代码必须优先读取 ON_DEMAND_ONLY。
 MANUAL_ONLY = ON_DEMAND_ONLY
 PRIORITY = ("lockdown_recovery", "deep_review", "downtime_maintenance",
-            "shalou_maintenance", "state_cleanup", "shalou_backup",
+            "shalou_maintenance", "state_cleanup", "housekeeping", "shalou_backup",
             "shalou_compaction", "digest_snapshot", "health_report")
 
 

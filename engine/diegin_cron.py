@@ -6,7 +6,7 @@
   python diegin_cron.py run <job>  # 强制运行指定任务
   python diegin_cron.py status     # 查看 cron 状态
 """
-import io, sys, os, json, datetime, subprocess, hashlib, shutil, re
+import io, sys, os, json, datetime, subprocess, hashlib, shutil, re, time
 from process_lock import FileProcessLock
 
 try:
@@ -126,6 +126,7 @@ def _read_config():
             cron_cfg.get("shalou_backup_archive_keep", 7) or 7),
         "shalou_maintenance_apply": bool(cron_cfg.get("shalou_maintenance_apply", True)),
         "state_cleanup_apply": bool(cron_cfg.get("state_cleanup_apply", True)),
+        "housekeeping_apply": bool(cron_cfg.get("housekeeping_apply", True)),
         "shalou_compaction_apply": bool(cron_cfg.get("shalou_compaction_apply", True)),
     }
 
@@ -615,6 +616,180 @@ def _purge_backup_archive(archive_dir, keep):
     return result
 
 
+_BACKUP_TMP_RE = re.compile(
+    r"^(memory_r\d+_e(?:\d+|timestamp_\d{8}_\d{6})\.db)"
+    r"\.tmp_(\d+)(?:-(?:shm|wal|journal))?$"
+)
+
+
+def _pid_is_alive(pid):
+    """Conservative PID liveness probe used only to protect in-flight backups."""
+    try:
+        pid = int(pid)
+    except Exception:
+        return True
+    if pid <= 0:
+        return True
+    if os.name == "nt":
+        try:
+            import ctypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return ctypes.get_last_error() == 5
+            try:
+                code = ctypes.c_ulong()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return True
+                return int(code.value) == 259
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _quarantine_stale_backup_temps(
+    backup_dir, archive_dir, *, now=None, min_age_s=1800, retain_days=7
+):
+    """Move dead-PID backup temporaries to recoverable quarantine, then age-purge."""
+    now = time.time() if now is None else float(now)
+    quarantine_root = os.path.join(archive_dir, "_orphan_backup_tmp")
+    result = {
+        "ok": True,
+        "candidates": 0,
+        "quarantined": 0,
+        "quarantined_bytes": 0,
+        "purged": 0,
+        "bytes_freed": 0,
+        "live_skipped": 0,
+        "young_skipped": 0,
+        "quarantine_dir": quarantine_root,
+        "errors": [],
+    }
+    groups = {}
+    try:
+        names = os.listdir(backup_dir)
+    except OSError as exc:
+        result["ok"] = False
+        result["errors"].append("list:%s" % str(exc)[:120])
+        return result
+    for name in names:
+        match = _BACKUP_TMP_RE.fullmatch(name)
+        if not match:
+            continue
+        path = os.path.join(backup_dir, name)
+        if not os.path.isfile(path):
+            continue
+        key = (match.group(1), int(match.group(2)))
+        groups.setdefault(key, []).append(path)
+
+    movable = []
+    for (_stem, pid), paths in groups.items():
+        result["candidates"] += len(paths)
+        if _pid_is_alive(pid):
+            result["live_skipped"] += len(paths)
+            continue
+        ages = []
+        for path in paths:
+            try:
+                ages.append(now - os.stat(path).st_mtime)
+            except OSError as exc:
+                result["errors"].append(
+                    "%s:stat:%s" % (os.path.basename(path), str(exc)[:80])
+                )
+        if len(ages) != len(paths):
+            continue
+        if min(ages) < float(min_age_s):
+            result["young_skipped"] += len(paths)
+            continue
+        movable.append((pid, paths))
+
+    if movable:
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        target_dir = os.path.join(quarantine_root, stamp)
+        manifest = {
+            "schema": "diegin.backup_orphan_quarantine.v1",
+            "quarantined_at": datetime.datetime.now().astimezone().isoformat(
+                timespec="seconds"
+            ),
+            "retain_days": int(retain_days),
+            "files": [],
+        }
+        try:
+            os.makedirs(target_dir, exist_ok=True)
+            for pid, paths in movable:
+                for source in paths:
+                    try:
+                        stat = os.stat(source)
+                        target = os.path.join(target_dir, os.path.basename(source))
+                        if os.path.exists(target):
+                            target += ".%d" % len(manifest["files"])
+                        os.replace(source, target)
+                        manifest["files"].append({
+                            "source_name": os.path.basename(source),
+                            "quarantined_name": os.path.basename(target),
+                            "pid": pid,
+                            "bytes": int(stat.st_size),
+                            "mtime_ns": int(stat.st_mtime_ns),
+                        })
+                        result["quarantined"] += 1
+                        result["quarantined_bytes"] += int(stat.st_size)
+                    except OSError as exc:
+                        result["errors"].append(
+                            "%s:move:%s" % (os.path.basename(source), str(exc)[:80])
+                        )
+            manifest_path = os.path.join(target_dir, "manifest.json")
+            tmp_manifest = manifest_path + ".tmp_%d" % os.getpid()
+            with open(tmp_manifest, "w", encoding="utf-8", newline="\n") as handle:
+                json.dump(manifest, handle, ensure_ascii=False, indent=2)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_manifest, manifest_path)
+        except OSError as exc:
+            result["errors"].append("quarantine:%s" % str(exc)[:120])
+
+    cutoff = now - max(1, int(retain_days)) * 86400
+    if os.path.isdir(quarantine_root):
+        for name in os.listdir(quarantine_root):
+            path = os.path.join(quarantine_root, name)
+            if not os.path.isdir(path):
+                continue
+            try:
+                manifest_path = os.path.join(path, "manifest.json")
+                if not os.path.isfile(manifest_path):
+                    continue
+                with open(manifest_path, "r", encoding="utf-8") as handle:
+                    manifest = json.load(handle)
+                if not isinstance(manifest, dict) or (
+                    manifest.get("schema") != "diegin.backup_orphan_quarantine.v1"
+                ):
+                    continue
+                if os.stat(path).st_mtime > cutoff:
+                    continue
+                size = sum(
+                    int(os.stat(os.path.join(root, file_name)).st_size)
+                    for root, _dirs, files in os.walk(path)
+                    for file_name in files
+                )
+                shutil.rmtree(path)
+                result["purged"] += 1
+                result["bytes_freed"] += size
+            except OSError as exc:
+                result["errors"].append(
+                    "%s:purge:%s" % (name, str(exc)[:80])
+                )
+    if result["errors"]:
+        result["ok"] = False
+    return result
+
+
 def _job_shalou_backup(cfg):
     """[B1 2026-10-05] Shalou memory.db 在线快照（轮次驱动，零定时器）。
 
@@ -640,6 +815,16 @@ def _job_shalou_backup(cfg):
     os.makedirs(_dir, exist_ok=True)
     _archive = os.path.join(_dir, "archive")
     os.makedirs(_archive, exist_ok=True)
+    _orphan_result = _quarantine_stale_backup_temps(_dir, _archive)
+    _append_audit(
+        "[CRON] shalou_backup orphan_tmp candidates=%s quarantined=%s "
+        "quarantined_bytes=%s purged=%s bytes_freed=%s ok=%s"
+        % (
+            _orphan_result.get("candidates"), _orphan_result.get("quarantined"),
+            _orphan_result.get("quarantined_bytes"), _orphan_result.get("purged"),
+            _orphan_result.get("bytes_freed"), _orphan_result.get("ok"),
+        )
+    )
     _rnd = _round_now()
     # 同一轮已有完整快照：复用，绝不因重试生成内容相同的新文件。
     _prior = sorted(
@@ -667,6 +852,7 @@ def _job_shalou_backup(cfg):
                                  else "archive_purge_failed"),
                         "file": _name, "reused": True,
                         "round": _rnd, "kept": len(_prior),
+                        "orphan_reconcile": _orphan_result,
                         "archive_purge": _archive_result}
             raise RuntimeError("stale round snapshot failed quick_check")
         except Exception:
@@ -794,6 +980,7 @@ def _job_shalou_backup(cfg):
             "file": os.path.basename(_dst), "mb": round(_mb, 1),
             "sha256": _sha, "event_seq": _seq, "round": _rnd,
             "kept": min(len(_all), _keep), "archived_old": _pruned,
+            "orphan_reconcile": _orphan_result,
             "archive_purge": _archive_result}
 
 
@@ -894,6 +1081,31 @@ def _job_state_cleanup(cfg):
     }
 
 
+def _job_housekeeping(cfg):
+    """Quarantine generated temporaries; state/backups are report-only."""
+    apply = bool(cfg.get("housekeeping_apply", True))
+    args = (["--apply"] if apply else []) + ["--json"]
+    out = _run_python_json("diegin_housekeeping.py", args, timeout=120)
+    if not out.get("ok"):
+        return out
+    result = out["result"]
+    _append_audit(
+        "[CRON] housekeeping mode=%s planned=%s moved=%s bytes=%s purged=%s freed=%s"
+        % (
+            result.get("mode"), result.get("planned"), result.get("moved"),
+            result.get("moved_bytes"), result.get("purged"),
+            result.get("bytes_freed"),
+        )
+    )
+    if result.get("ok") is False:
+        return {
+            "ok": False,
+            "note": result.get("error") or "housekeeping_failed",
+            "result": result,
+        }
+    return result
+
+
 def _job_shalou_compaction(cfg):
     """Back up first, then run reversible dedupe/consolidation/compaction."""
     apply = bool(cfg.get("shalou_compaction_apply", True))
@@ -962,6 +1174,7 @@ JOBS = {
     "shalou_backup": {"fn": _job_shalou_backup},
     "shalou_maintenance": {"fn": _job_shalou_maintenance},
     "state_cleanup": {"fn": _job_state_cleanup},
+    "housekeeping": {"fn": _job_housekeeping},
     "shalou_compaction": {"fn": _job_shalou_compaction},
 }
 
@@ -1035,7 +1248,9 @@ def _round_due(name):
 
 _RETAINED_CLEANUP_JOBS = {
     "shalou_maintenance",
+    "shalou_backup",
     "state_cleanup",
+    "housekeeping",
     "shalou_compaction",
 }
 

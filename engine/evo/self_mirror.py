@@ -493,6 +493,42 @@ class SelfMirror:
                     if _age_d >= STORAGE_STALE_DAYS and (
                             ".bak" in _f or ".pre_" in _f or _f.endswith(".tmp") or ".old" in _f):
                         _stale += _sz
+            def _tree_bytes(_path):
+                _bytes = 0
+                if not _path or not os.path.isdir(_path):
+                    return 0
+                for _r, _dirs, _files in os.walk(_path):
+                    _dirs[:] = [
+                        _name for _name in _dirs
+                        if not os.path.islink(os.path.join(_r, _name))
+                    ]
+                    for _name in _files:
+                        _file_path = os.path.join(_r, _name)
+                        try:
+                            _bytes += int(os.stat(_file_path).st_size)
+                        except Exception:
+                            pass
+                return _bytes
+
+            _portable_root = os.path.dirname(os.path.dirname(_root))
+            _shalou_dir = os.path.join(
+                os.path.dirname(_root), "shalou"
+            )
+            _backup_dir = os.path.join(
+                _portable_root, "备份", "shalou"
+            )
+            _shalou_bytes = _tree_bytes(_shalou_dir)
+            _backup_bytes = _tree_bytes(_backup_dir)
+            _logs_bytes = _tree_bytes(os.path.join(_root, "var", "logs"))
+            _quarantine_bytes = (
+                _tree_bytes(
+                    os.path.join(_backup_dir, "archive", "_orphan_backup_tmp")
+                )
+                + _tree_bytes(
+                    os.path.join(_root, "var", "archive", "cleanup_quarantine")
+                )
+            )
+            _all_total = _total + _shalou_bytes + _backup_bytes
             _mb = lambda _b: round(_b / 1048576.0, 3)
             _hist: Dict[str, Any] = {}
             _hp = os.path.join(_sd, "storage_size_history.json")
@@ -506,7 +542,11 @@ class SelfMirror:
                 _hist = {}
             _today = datetime.date.today().isoformat()
             _rec = {"total_mb": _mb(_total), "cold_mb": _mb(_cold), "stale_mb": _mb(_stale),
-                    "shalou_mb": _mb(_bucket.get("shalou", 0))}
+                    "shalou_mb": _mb(_shalou_bytes),
+                    "backup_mb": _mb(_backup_bytes),
+                    "quarantine_mb": _mb(_quarantine_bytes),
+                    "logs_mb": _mb(_logs_bytes),
+                    "all_total_mb": _mb(_all_total)}
             if _hist.get(_today) != _rec:
                 _hist[_today] = _rec
                 for _k in sorted(_hist)[:-STORAGE_HISTORY_KEEP]:
@@ -526,16 +566,29 @@ class SelfMirror:
             except Exception:
                 _span = 0
             _growth = None
+            _all_growth = None
             if _older:
                 try:
                     _growth = round(float(_rec["total_mb"]) - float(_hist[_older[-1]].get("total_mb") or 0.0), 3)
+                    _old_all = _hist[_older[-1]].get("all_total_mb")
+                    _all_growth = (
+                        round(float(_rec["all_total_mb"]) - float(_old_all), 3)
+                        if _old_all is not None else None
+                    )
                 except Exception:
                     _growth = None
             _out = {"unavailable": False,
                     "总MB": _mb(_total),
+                    "沙漏MB": _mb(_shalou_bytes),
+                    "备份MB": _mb(_backup_bytes),
+                    "隔离区MB": _mb(_quarantine_bytes),
+                    "日志MB": _mb(_logs_bytes),
+                    "全量MB": _mb(_all_total),
                     "冷存MB": _mb(_cold),
                     "陈旧副本MB": _mb(_stale),
                     "近7天净增MB": _growth,
+                    "全量近7天净增MB": _all_growth,
+                    "全量增长可得": _all_growth is not None,
                     "增长可得": _growth is not None,
                     "历史天数": len(_hist),
                     "历史跨度天数": _span,

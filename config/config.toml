@@ -29,6 +29,7 @@ shalou_backup_archive_keep = 7
 # 自动清理默认启用；维护只做 active -> dormant 软休眠和历史归档，不物理删除记忆。
 shalou_maintenance_apply = true
 state_cleanup_apply = true
+housekeeping_apply = true
 shalou_compaction_apply = true
 
 [maintenance.rounds]
