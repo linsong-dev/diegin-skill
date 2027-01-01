@@ -32,6 +32,7 @@ def _write_json(path: Path, value: object) -> None:
 
 def _hook_env(codex_home: Path) -> dict[str, str]:
     diegin_root = codex_home / "diegin"
+    profile_root = diegin_root / "profile"
     env = os.environ.copy()
     env.update({
         "CODEX_HOME": str(codex_home),
@@ -41,8 +42,13 @@ def _hook_env(codex_home: Path) -> dict[str, str]:
         "SYSTEMROOT": str(Path(r"C:\Windows")),
         "TEMP": str(diegin_root / "tmp"),
         "TMP": str(diegin_root / "tmp"),
-        "USERPROFILE": str(diegin_root / "profile"),
+        "USERPROFILE": str(profile_root),
+        "HOME": str(profile_root),
+        "LOCALAPPDATA": str(profile_root / "AppData" / "Local"),
+        "APPDATA": str(profile_root / "AppData" / "Roaming"),
     })
+    env.pop("HOMEDRIVE", None)
+    env.pop("HOMEPATH", None)
     return env
 
 
@@ -54,7 +60,8 @@ def _prepare_audit_root(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
     (diegin_root / "var" / "state").mkdir(parents=True)
     (diegin_root / "var" / "logs").mkdir(parents=True)
     (diegin_root / "tmp").mkdir()
-    (diegin_root / "profile").mkdir()
+    (diegin_root / "profile" / "AppData" / "Local").mkdir(parents=True)
+    (diegin_root / "profile" / "AppData" / "Roaming").mkdir(parents=True)
 
     for name in ("diegin_pre_tool.ps1", "diegin_post_tool.ps1"):
         shutil.copy2(

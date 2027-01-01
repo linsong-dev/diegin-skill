@@ -7,7 +7,7 @@
   * 不做重量任务：gates / sync_guard / proc_audit 明确列为按需能力（见方案 W3-0 D-1）。
   * 幂等：同一轮内重复调用不会重复执行 —— run_job 成功后推进 last_run_round，
     该轮再次调用时轮次差为 0 < 阈值，判为 not_due。
-  * keysync_extract 已因 Codex-DS 直联废弃，仅保留 diegin_cron 的手动历史取证入口。
+  * 公开版本不携带开发机专属的手动取证任务。
 """
 import json, os, subprocess, sys, time
 from process_lock import FileProcessLock
@@ -280,8 +280,8 @@ def due_list() -> list:
 
 
 # [ACC-OPS-106 2026-10-13 · 去饿死]
-# 长任务 = **实跑必然超出钩子预算**者。实测：`keysync_extract` 71s（logs.db 已达 10.67 GB，
-#   远超设计口径「~0.65 GB/天 × 3 天」）≫ 钩子预算 15/20s ⇒ 在钩子内**不可能跑完**。
+# 长任务 = **实跑必然超出钩子预算**者。大库维护在没有后台执行时可能远超
+#   15/20 秒钩子预算，因此必须与钩子解耦。
 # 处置：仍由**轮次/交互**触发（不是定时器、不是常驻循环），但**进程与钩子解耦**（detached）；
 #   完成时由 diegin_cron 自己推进 last_run_round ⇒ 判据仍是轮次，不是墙上时钟。
 DETACHED_JOBS = ("shalou_maintenance", "shalou_compaction")
@@ -372,8 +372,8 @@ def run_one(budget_s: int = 20) -> dict:
     [ACC-OPS-106 2026-10-13 去饿死] 选谁跑 = **最久未「尝试」者优先**
     （`cron_state::last_attempt_round` 最小；从未尝试 ⇒ -1），PRIORITY 仅作同值时次序。
     病根（实测）：固定取 PRIORITY 队首时，一个**永远跑不完**的任务会**恒居队首**，
-    把同队列任务一起饿死 —— 2026-10-11 20:00 注销批任务后，keysync_extract 每轮超时、
-    last_run_round 永不推进 ⇒ shalou_backup 被饿死 426 轮，G1 判红且**无修复路径**。
+    把同队列任务一起饿死：一个长期超时任务会让 last_run_round 永不推进，后续任务
+    因而长期得不到执行机会。
     纪律不变：失败**绝不假装成功**（不推进 last_run_round），只是**不再独占队首**。
     """
     scheduler_lock = FileProcessLock(os.path.join(STATE, ".scheduler.lock"))

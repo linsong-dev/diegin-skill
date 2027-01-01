@@ -1,7 +1,7 @@
 ﻿# [DGEN] dgen-hook-verify — 钩子注入健康体检
 #   1) PostCompact 是否真实触发（区分隔离探针 vs 真实压缩）
 #   2) 行动时刻记忆在 UserPromptSubmit 的投递判定（含 skip_* 归因）
-#   3) CODEX-DS 直联：KeySync-Bridge strip-proxy 已废弃，不做 400 检查
+#   3) 旧桥接代理探测：仅作为可选兼容检查
 #   4) hooks.json 注册 + config.toml 信任状态
 # 用法：powershell -NoProfile -ExecutionPolicy Bypass -File .\dgen-hook-verify.ps1 [-Minutes 30]
 param([int]$Minutes = 30, [string]$CodexHome = "")
@@ -95,7 +95,7 @@ Write-Host ""
 
 # ---- 3) 废弃通道说明 ----
 Write-Host "-- 3) 孤儿 400（已废弃通道） --" -ForegroundColor White
-Emit 'N/A' "CODEX-DS 直联；KeySync-Bridge strip-proxy.log 已废弃，本项按设计不适用" 'Green'
+Emit 'N/A' "未发现旧桥接代理配置，本项按设计不适用" 'Green'
 Write-Host ""
 
 # ---- 4) 便携 UI 八事件注册与信任 ----

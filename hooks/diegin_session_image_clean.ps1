@@ -86,7 +86,7 @@ if (-not $allSessions) {
     exit 0
 }
 
-# 二进制内容类型：keysync/DeepSeek 桥接不支持，会触发 "unknown variant image_url" 反序列化错误
+# 二进制内容类型：部分模型桥接器不支持，可能触发 image_url 反序列化错误
 $binaryTypes = @('input_image','image_url','output_image','input_file','output_file','input_audio','output_audio','input_video','output_video')
 $placeholder = "[Diegin: 图片/文件内容已移除，当前模型不支持image_url]"
 

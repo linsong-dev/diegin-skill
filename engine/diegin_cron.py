@@ -186,15 +186,9 @@ def _job_lockdown_recovery(cfg):
 def _job_health_report(cfg):
     """健康刷新：cronFailureRate 由硬编码改为真实统计"""
     st = _load_state()
-    # keysync_extract 已废弃为仅手动取证任务；历史失败只保留在审计里，
-    # 不再作为当前自动调度健康率的分母或分子。
-    excluded = set(LEGACY_MANUAL_JOBS)
-    runs = sum(int(v or 0) for k, v in st.get("runs", {}).items()
-               if k not in excluded)
+    runs = sum(int(v or 0) for k, v in st.get("runs", {}).items())
     fails = sum(int(v or 0) for k, v in st.get("failures", {}).items()
-                if k not in excluded)
-    historical_fails = sum(int(v or 0) for k, v in st.get("failures", {}).items()
-                           if k in excluded)
+                if k not in LEGACY_MANUAL_JOBS)
     rate = round(100.0 * fails / max(runs, 1))
     if os.path.exists(HEALTH):
         try:
@@ -202,8 +196,8 @@ def _job_health_report(cfg):
                 health = json.load(f)
             health.setdefault("metrics", {})["cronFailureRate"] = {
                 "value": rate, "count": runs,
-                "desc": "当前自动调度失败率(失败%d/总%d；历史手动任务失败%d已隔离)"
-                        % (fails, runs, historical_fails),
+                "desc": "当前自动调度失败率(失败%d/总%d；历史手动任务%d项已隔离)"
+                        % (fails, runs, len(LEGACY_MANUAL_JOBS)),
             }
             health["lastUpdated"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
             with open(HEALTH, "w", encoding="utf-8") as f:
@@ -211,8 +205,7 @@ def _job_health_report(cfg):
         except Exception:
             pass
     return {"ok": True, "cronFailureRate": rate, "runs": runs,
-            "failures": fails, "excluded_jobs": sorted(excluded),
-            "excluded_historical_failures": historical_fails}
+            "failures": fails, "excluded_jobs": sorted(LEGACY_MANUAL_JOBS)}
 
 
 
@@ -542,29 +535,6 @@ def _job_doc_truth(cfg):
     return {"ok": False, "rc": _rc,
             "note": "**不可判**（rc=%s，不得当绿）：%s" % (_rc, _tail[-300:]),
             "tail": _tail[-400:]}
-
-
-def _job_keysync_extract(cfg):
-    """[A1 2026-10-05] logs.db 只读提取：真独有内容沉淀为长期小台账。
-
-    病根：logs.db（bifrost-http）是 3 天滚动窗（config.json::logs_store.retention_days=3），
-    记录生成后 3 天内不提取即永久丢失。工具自身只读（mode=ro + query_only=1），
-    写入带时间戳的新目录，绝不改动源库、绝不覆盖旧产物。
-    轮次刻度见 due_tasks.DUE_ROUNDS["keysync_extract"]=200（≈2.8h ≪ 3 天窗口）。
-    """
-    _script = os.path.join(DEV_ROOT, "TOOL", "keysync_extract_logs.py")
-    if not os.path.isfile(_script):
-        return {"ok": False, "note": "提取器不存在: %s" % _script}
-    try:
-        _p = subprocess.run([sys.executable, _script], capture_output=True, timeout=120)
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "note": "提取超时(>120s)；轮次不推进，下轮重试"}
-    _lines = (getattr(_p, "stdout", b"") or b"").decode("utf-8", "replace").strip().splitlines()
-    _note = _lines[-1].strip() if _lines else ""
-    if _p.returncode != 0:
-        _err = (getattr(_p, "stderr", b"") or b"").decode("utf-8", "replace").strip().splitlines()
-        _note = (_err[-1].strip() if _err else _note) or _note
-    return {"ok": _p.returncode == 0, "rc": _p.returncode, "note": _note[:200]}
 
 
 def _purge_backup_archive(archive_dir, keep):
@@ -1178,10 +1148,8 @@ JOBS = {
     "shalou_compaction": {"fn": _job_shalou_compaction},
 }
 
-# 已废弃能力仅保留显式历史命令；自动 due 只遍历 JOBS，绝不会触达此表。
-LEGACY_MANUAL_JOBS = {
-    "keysync_extract": {"fn": _job_keysync_extract},
-}
+# 兼容旧 CLI 的空表；公开版本不携带开发机专属任务。
+LEGACY_MANUAL_JOBS = {}
 
 
 def _record_failure(st, name, err, result=None):
