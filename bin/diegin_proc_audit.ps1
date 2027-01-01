@@ -30,8 +30,7 @@ $HARD_BLOCK = @('csrss','winlogon','wininit','services','lsass','smss','explorer
     'registry','dwm','fontdrvhost','ctfmon','conhost','wmiprvse','audiodg','spoolsv','taskhostw',
     'runtimebroker','startmenuexperiencehost','textinputhost','shellexperiencehost','searchindexer',
     'searchhost','sihost','taskhost','dllhost','lsaiso','securityhealthservice','sgrmbroker',
-    'tc','tdxw','tdxclaw','tim','chatgpt','codex','wechat','bifrost-http','presentmonservice',
-    'noderepl','node_repl','explorer.exe','powershell','pwsh','cmd','node','python','pythonw')
+    'codex','noderepl','node_repl','explorer.exe','powershell','pwsh','cmd','node','python','pythonw')
 # 【需人工确认】非系统但非本迭进用途的进程，只报告不回收
 $REPORT_ONLY = @('chrome','msedge','firefox','excel','winword','powerpnt','outlook','wps','et','notepad')
 

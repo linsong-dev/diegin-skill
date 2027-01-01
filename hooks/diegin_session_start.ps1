@@ -155,7 +155,7 @@ try {
 } catch { }
 
 
-# 会话图片清理：在模型请求前移除 image_url 等二进制内容（防止 keysync/DeepSeek 反序列化失败）
+# 会话图片清理：在模型请求前移除 image_url 等二进制内容（兼容不支持图片项的桥接器）
 try {
     $imgClean = Join-Path $g_pr "hooks\diegin_session_image_clean.ps1"
     if (Test-Path $imgClean) { & $imgClean }

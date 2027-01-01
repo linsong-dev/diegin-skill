@@ -139,7 +139,7 @@ def test_intent_drift_triggered_on_unrelated_input(monkeypatch, tmp_path, snap_r
     monkeypatch.setattr(evo_main, "constancy_recoverable", lambda: _fake_recoverable())
     monkeypatch.setattr(self_mirror, "_get_state_path",
                         lambda: os.path.join(str(tmp_path), "self_mirror.json"))
-    out = call_diegin.pre_check({"task": "帮我查一下今天A股市场主线是什么"})
+    out = call_diegin.pre_check({"task": "帮我查一下今天项目主线是什么"})
     drift = out.get("intent_drift")
     assert drift and drift.get("triggered") is True
     assert drift.get("score") < 0.5

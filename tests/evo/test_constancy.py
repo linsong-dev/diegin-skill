@@ -146,14 +146,14 @@ def test_cleanup_expired_removes_stale(tmp_path, monkeypatch):
 def test_find_by_intent_fuzzy_match(tmp_path, monkeypatch):
     """v3.9.1 模糊恢复：自然语言按意图检索可恢复任务（无 task_id）"""
     reg = _make_registry(tmp_path, monkeypatch)
-    a = reg.begin("A股资金增值模拟盘：15万到50万年度目标")
+    a = reg.begin("代码质量改进计划：15项到50项年度目标")
     reg.suspend(a["task_id"])
     b = reg.begin("三角洲行动游戏优化与ROG散热配置")
     reg.suspend(b["task_id"])
     c = reg.begin("已完成任务不参与匹配")
     reg.complete(c["task_id"])
 
-    r1 = reg.find_by_intent("恢复 A股模拟盘那个任务")
+    r1 = reg.find_by_intent("恢复代码质量改进那个任务")
     assert r1 and r1[0]["task_id"] == a["task_id"]
     assert r1[0]["score"] > 0
     assert len(r1[0]["summary"]) <= USER_SUMMARY_MAX_CHARS
@@ -171,15 +171,15 @@ def test_find_by_intent_fuzzy_match(tmp_path, monkeypatch):
 def test_find_by_intent_score_order_and_topk(tmp_path, monkeypatch):
     """v3.9.1 模糊恢复：分数降序 + top_k 截断 + 最相似排前"""
     reg = _make_registry(tmp_path, monkeypatch)
-    t1 = reg.begin("交易系统开发与首板回测验证")
+    t1 = reg.begin("数据引擎开发与回归验证")
     reg.suspend(t1["task_id"])
-    t2 = reg.begin("交易纪律与仓位管理规则梳理")
+    t2 = reg.begin("发布纪律与风险控制规则梳理")
     reg.suspend(t2["task_id"])
     t3 = reg.begin("开发文档整理与知识层对齐")
     reg.suspend(t3["task_id"])
 
 
-    r = reg.find_by_intent("交易 系统 开发", top_k=2)
+    r = reg.find_by_intent("数据 引擎 开发", top_k=2)
     assert len(r) <= 2
     assert r[0]["score"] >= r[-1]["score"]
     assert r[0]["task_id"] == t1["task_id"]
@@ -190,14 +190,14 @@ def test_find_by_intent_hollow_downweight(tmp_path, monkeypatch):
     """v3.9.2 空壳降权：自动立项快照（intent==criteria 且无待办）分数 ×0.5，
     真实任务不被本对话消息快照抢占。"""
     reg = _make_registry(tmp_path, monkeypatch)
-    _hollow_text = "迭进 推广 用迭进的 恢复率 0 关联 进行试试"
+    _hollow_text = "迭进 文档 用迭进的 恢复率 0 关联 进行试试"
     hollow = reg.begin(_hollow_text, completion_criteria=_hollow_text)  # 自动立项快照：criteria==原话
     reg.suspend(hollow["task_id"])
-    real = reg.begin("迭进推广 v2（九章版）：更新推广计划书",
-                     completion_criteria="推广计划书九章化+发布",
-                     pending_items=["更新计划书"])
+    real = reg.begin("迭进文档改进 v2（十章版）：更新发布说明",
+                     completion_criteria="发布说明十章化+校验",
+                     pending_items=["更新发布说明"])
     reg.suspend(real["task_id"])
-    r = reg.find_by_intent("恢复 迭进推广 任务", top_k=3, shalou_fallback=False)
+    r = reg.find_by_intent("恢复 迭进文档改进 任务", top_k=3, shalou_fallback=False)
     assert r and r[0]["task_id"] == real["task_id"]
     hollow_score = next(t["score"] for t in r if t["task_id"] == hollow["task_id"])
     real_score = next(t["score"] for t in r if t["task_id"] == real["task_id"])
@@ -209,18 +209,18 @@ def test_find_by_intent_candidate_three_tuple(tmp_path, monkeypatch):
     """v3.9.3 候选附带三件套：summary + completion_criteria + pending_items，
     供多候选待确认时直接展示任务全貌，避免助手翻文件重建上下文。"""
     reg = _make_registry(tmp_path, monkeypatch)
-    real = reg.begin("迭进推广 v2（九章版）：按律令九章更新推广计划书并执行推广",
-                     completion_criteria="推广计划书九章化+发布+README案例章节",
-                     pending_items=["更新计划书九章版", "整理实战数据包", "发布技术文"])
+    real = reg.begin("迭进文档改进 v2（十章版）：更新发布说明并执行校验",
+                     completion_criteria="发布说明十章化+校验+README示例章节",
+                     pending_items=["更新发布说明十章版", "整理回归样本", "运行发布校验"])
     reg.suspend(real["task_id"])
-    other = reg.begin("A股模拟盘交易任务")
+    other = reg.begin("性能优化任务")
     reg.suspend(other["task_id"])
-    r = reg.find_by_intent("恢复 迭进推广 任务", top_k=3, shalou_fallback=False)
+    r = reg.find_by_intent("恢复 迭进文档改进 任务", top_k=3, shalou_fallback=False)
     assert r and r[0]["task_id"] == real["task_id"]
     assert "completion_criteria" in r[0]
     assert "pending_items" in r[0]
-    assert "推广计划书九章化" in r[0]["completion_criteria"]
-    assert "更新计划书九章版" in r[0]["pending_items"][0]
+    assert "发布说明十章化" in r[0]["completion_criteria"]
+    assert "更新发布说明十章版" in r[0]["pending_items"][0]
     # 裁剪控制：completion_criteria ≤120 字、pending 单条 ≤60 字、最多 3 条
     assert len(r[0]["completion_criteria"]) <= 120
     assert all(len(x) <= 60 for x in r[0]["pending_items"])
@@ -237,9 +237,9 @@ def test_find_by_intent_shalou_fallback_no_high_conf(tmp_path, monkeypatch):
     reg.suspend(a["task_id"])
     monkeypatch.setattr(constancy.TaskRegistry, "_shalou_fallback",
                         staticmethod(lambda text, top_k=3: [{
-                            "kind": "memory", "task_id": "", "summary": "迭进推广相关内容片段",
-                            "text": "迭进推广相关内容片段", "space": "raw_chat", "score": 0.55}]))
-    r = reg.find_by_intent("恢复 迭进推广 任务", top_k=3)
+                            "kind": "memory", "task_id": "", "summary": "迭进文档改进相关内容片段",
+                            "text": "迭进文档改进相关内容片段", "space": "raw_chat", "score": 0.55}]))
+    r = reg.find_by_intent("恢复 迭进文档改进 任务", top_k=3)
     assert r and r[0]["kind"] == "memory"
     assert r[0]["task_id"] == ""
 
@@ -247,8 +247,8 @@ def test_find_by_intent_shalou_fallback_no_high_conf(tmp_path, monkeypatch):
 def test_find_by_intent_skips_fallback_when_high_conf(tmp_path, monkeypatch):
     """v3.9.2 Shalou 兜底：唯一高置信任务候选存在时不触发降级检索"""
     reg = _make_registry(tmp_path, monkeypatch)
-    a = reg.begin("迭进推广 v2（九章版）：更新推广计划书并执行",
-                  completion_criteria="推广计划书九章化+发布",
+    a = reg.begin("迭进文档改进 v2（十章版）：更新发布说明并执行",
+                  completion_criteria="发布说明十章化+校验",
                   pending_items=["更新"])
     reg.suspend(a["task_id"])
     called = {"n": 0}
@@ -256,7 +256,7 @@ def test_find_by_intent_skips_fallback_when_high_conf(tmp_path, monkeypatch):
         called["n"] += 1
         return []
     monkeypatch.setattr(constancy.TaskRegistry, "_shalou_fallback", staticmethod(_fb))
-    r = reg.find_by_intent("恢复 迭进推广 v2 任务", top_k=3)
+    r = reg.find_by_intent("恢复 迭进文档改进 v2 任务", top_k=3)
     assert r and r[0]["task_id"] == a["task_id"]
     assert called["n"] == 0
 
@@ -269,8 +269,8 @@ def test_shalou_fallback_parses_hits(tmp_path, monkeypatch):
     mi = types.ModuleType("shalou.diegin_integration")
     def _fake_search(query, max_results=5, **kwargs):
         return [
-            {"text": "A股模拟盘任务记录", "score": 0.8, "space": "raw_chat"},
-            {"text": "A股模拟盘任务记录", "score": 0.9, "space": "codex"},  # 双空间重复 → 去重
+            {"text": "数据引擎任务记录", "score": 0.8, "space": "raw_chat"},
+            {"text": "数据引擎任务记录", "score": 0.9, "space": "codex"},  # 双空间重复 → 去重
             {"text": "  ", "score": 0.9, "space": "codex"},
             {"text": "决策记录片段", "score": 0.6},
             "not-a-dict",
@@ -278,7 +278,7 @@ def test_shalou_fallback_parses_hits(tmp_path, monkeypatch):
     mi.memory_search = _fake_search
     monkeypatch.setitem(sys.modules, "shalou", pkg)
     monkeypatch.setitem(sys.modules, "shalou.diegin_integration", mi)
-    out = constancy.TaskRegistry._shalou_fallback("模拟盘", top_k=3)
+    out = constancy.TaskRegistry._shalou_fallback("数据引擎", top_k=3)
     assert len(out) == 2
     assert out[0]["kind"] == "memory" and out[0]["space"] == "raw_chat"
     assert out[1]["space"] == "codex"

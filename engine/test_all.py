@@ -930,7 +930,7 @@ def test_constancy_goal_gate():
     _no = ["现在感觉，迭进 沙漏 一片混乱，感觉无从着手处理?",
            "恒常门每轮自动建任务是有问题的对吗",
            "全搞定他们", "先修", "以上内容你的建议是什么？",
-           "冒烟检查", "去看TQ 交易函数",
+           "冒烟检查", "去看失败函数",
            "去处理 codex://threads/01a09884-797f-7a81",
            "<in-app-browser-context source=\"ambient-ui-state\">",
            "# Files mentioned by the user:\n\n## 某文档:",
@@ -943,7 +943,7 @@ def test_constancy_goal_gate():
             ("1 改闸门，然后补回归锁", "step+seq"),
             ("按 A 方案加闸门，完成后出交付件", "strong"),
             ("继续 goal_demo_20260101_1to2", "continue"),
-            ("A股资金增值目标: 2026-12-31 前 15万→50万", "goal+date")]
+            ("性能改进目标: 2026-12-31 前完成 50 项", "goal+date")]
     c2 = True
     for _t, _r in _yes:
         _g = G(_t)
@@ -2175,13 +2175,11 @@ def test_cron_round_due():
             c13 = check("队列轮转·新一轮最久未尝试任务可取得队首",
                         _r2.get("name") == "shalou_backup" and _r2.get("ok") is True,
                         "pick=%r ok=%r" % (_r2.get("name"), _r2.get("ok")))
-            c14 = check("调度口径·keysync_extract 仅保留历史手动入口，自动调度残留为 0",
-                        "keysync_extract" not in _du.MANUAL_ONLY
-                        and "keysync_extract" not in _du.DUE_ROUNDS
-                        and "keysync_extract" not in _du.PRIORITY
-                        and "keysync_extract" not in _du.DETACHED_JOBS
-                        and "keysync_extract" not in _cr.JOBS
-                        and "keysync_extract" in _cr.LEGACY_MANUAL_JOBS)
+            c14 = check("调度口径·公开版本不携带开发机专属手动任务",
+                        not _cr.LEGACY_MANUAL_JOBS
+                        and set(_du.DETACHED_JOBS) <= {
+                            "shalou_maintenance", "shalou_compaction"
+                        })
         finally:
             _du.subprocess.run = _ors
             _du._spawn_detached = _osp
@@ -4314,7 +4312,7 @@ def test_gate_g1_round_driven():
 
     病根（既有问题，2026-10-02 起持续判红，非本轮引入）：调度已于 2026-10-04 改为轮次驱动
     （`due_tasks.py`；`MANUAL_ONLY` 明确 gates/sync_guard/proc_audit 不自动跑），而 G1 的
-    stale/density 仍按**小时**判 ⇒ `density[sync_guard] 49.5h/24h`、`stale[keysync_extract] 33h/6h`
+    stale/density 仍按**小时**判 ⇒ `density[sync_guard] 49.5h/24h`、长任务按 6h 失效
     永远无法转绿 —— 无修复路径，ACC-OPS-029/058 同族病。
     [ACC-OPS-092 2026-10-11 零定时器终态] 小时口径分支已**整体删除**（OS 计划任务已注销，
     没有任何驱动器按小时跑任务 ⇒ 回落它只会再造「有闸门、无修复路径」的结构性假红）。
