@@ -3,7 +3,6 @@
 """
 import os
 import sys
-import datetime
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "engine"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "engine", "evo"))
@@ -54,20 +53,22 @@ def test_courage_confirm_cap(tmp_path, monkeypatch):
 
 
 def test_min_interval_blocks_frequent(tmp_path, monkeypatch):
-    """与前次运行间隔 <3轮 且 <1小时 → 不触发（最小运行间隔）。"""
+    """同一轮且同一检查点 → 不触发（最小运行间隔）。"""
     m = _make(tmp_path, monkeypatch)
     m._state["round"] = 10
     m._state["last_mirror_round"] = 10  # 同一轮刚照过
-    m._state["last_mirror_at"] = datetime.datetime.now().isoformat()
+    m._state["last_mirror_checkpoint"] = 5
+    monkeypatch.setattr(m, "_checkpoint_count", lambda: 5)
     assert m.should_mirror() is False
 
 
 def test_min_interval_not_blocking_normal_frequency(tmp_path, monkeypatch):
-    """最小间隔是护栏：10轮频率已到且轮差≥3 → 正常触发（不被最小间隔拦截）。"""
+    """10轮频率已到且检查点跨1格 → 正常触发。"""
     m = _make(tmp_path, monkeypatch)
     m._state["round"] = 20
     m._state["last_mirror_round"] = 10  # 差 10 轮（跟随频率到点）
-    m._state["last_mirror_at"] = datetime.datetime.now().isoformat()  # 时差<1h，但轮差≥3 已满足最小间隔
+    m._state["last_mirror_checkpoint"] = 4
+    monkeypatch.setattr(m, "_checkpoint_count", lambda: 5)
     assert m.should_mirror() is True
 
 

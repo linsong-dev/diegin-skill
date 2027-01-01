@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """运维手册养护建议·可选增强（trail §45 待处理①）：
-2.1 温启动（自照镜连续跳过≥5次/距上次≥3天 → 轻量校准模式）
+2.1 温启动（自照镜连续跳过≥5次/距上次≥120轮 → 轻量校准模式）
 2.2 用户意图温度计（当前输入 vs 最近 pending 任务意图相似度<0.5 → 意图漂移信号）
 2.3 决策超时熔断（衡阶段耗时>2s → 标记降级提示）
 2.8 主动推进上限（每次最多验证 1 条 staging 规则）
@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "engine")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "engine", "evo"))
 
 from evo import self_mirror
-from evo.self_mirror import SelfMirror, WARM_START_SKIPS, WARM_START_DAYS
+from evo.self_mirror import SelfMirror, WARM_START_SKIPS, WARM_START_ROUNDS
 from tracker import BehaviorTracker
 from rule_engine import RuleEngine
 import evo.main as evo_main
@@ -95,10 +95,11 @@ def test_warm_start_due_after_skips_light_mirror(tmp_path, monkeypatch):
     assert m._state["consecutive_skips"] == 0
 
 
-def test_warm_start_due_by_days(tmp_path, monkeypatch):
+def test_warm_start_due_by_rounds(tmp_path, monkeypatch):
     m = _make_mirror(tmp_path, monkeypatch)
-    m._state["last_mirror_at"] = (
-        datetime.datetime.now() - datetime.timedelta(days=WARM_START_DAYS)).isoformat()
+    m._state["round"] = WARM_START_ROUNDS
+    m._state["last_mirror_round"] = 0
+    m._state["last_mirror_at"] = datetime.datetime.now().isoformat()
     assert m.warm_start_due() is True
 
 
@@ -119,6 +120,8 @@ def test_mirror_run_if_due_normal_resets_skip(tmp_path, monkeypatch):
     m.note_skip()
     m.note_skip()
     m._state["round"] = 10  # 每10轮到期 → 正常自照
+    m._state["last_mirror_checkpoint"] = 0
+    monkeypatch.setattr(m, "_checkpoint_count", lambda: 1)
     report = evo_main.mirror_run_if_due()
     assert report is not None
     assert report.get("warm_start") is None  # 正常模式，非轻量

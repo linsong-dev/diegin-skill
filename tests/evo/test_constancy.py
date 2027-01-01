@@ -76,6 +76,50 @@ def test_terminal_status_cannot_resume(tmp_path, monkeypatch):
     assert reg.resume(b["task_id"]) is False
 
 
+def test_session_close_preserves_validated_completion(tmp_path, monkeypatch):
+    reg = _make_registry(tmp_path, monkeypatch)
+    validated = reg.begin("validated task")["task_id"]
+    unfinished = reg.begin("unfinished task")["task_id"]
+    reg.bind_session("session-a", validated)
+    reg.bind_session("session-a", unfinished)
+    reg._tasks[validated]["last_validation"] = {
+        "validation_id": "validation-1",
+        "status": "passed",
+        "state_hash": "abc123",
+    }
+    reg.session_sync("session-b", close_reason="switch")
+    assert reg._tasks[validated]["status"] == "completed"
+    assert reg._tasks[validated]["completed_at"]
+    assert reg._tasks[validated]["acceptance_evidence"]["kind"] == "validation"
+    assert reg._tasks[unfinished]["status"] == "paused"
+    assert unfinished in {item["task_id"] for item in reg.find_recoverable()}
+    deferred = reg._load_sessions().get("session_close_deferred") or []
+    assert any(item.get("task_id") == unfinished and
+               item.get("reason") == "other_session_active" for item in deferred)
+
+
+def test_terminal_stats_are_independent(tmp_path, monkeypatch):
+    reg = _make_registry(tmp_path, monkeypatch)
+    completed = reg.begin("completed")["task_id"]
+    abandoned = reg.begin("abandoned")["task_id"]
+    expired = reg.begin("expired")["task_id"]
+    active = reg.begin("active")["task_id"]
+    reg.complete(completed, reason="accepted")
+    reg.abandon(abandoned, reason="not accepted")
+    reg._tasks[expired]["status"] = "expired"
+    reg._tasks[expired]["expired_at"] = reg._now_iso()
+    stats = reg.terminal_stats()
+    assert stats == {
+        "completed": 1,
+        "abandoned": 1,
+        "expired": 1,
+        "active": 1,
+        "other": 0,
+    }
+    assert reg._tasks[completed]["completion_reason"] == "accepted"
+    assert reg._tasks[abandoned]["abandoned_at"]
+
+
 def test_user_summary_within_50_chars(tmp_path, monkeypatch):
     reg = _make_registry(tmp_path, monkeypatch)
     long_intent = "这是一段非常长的任务意图描述，用于验证用户可见摘要必须被截断到五十个字以内并且加上状态前缀" * 2
@@ -86,16 +130,18 @@ def test_user_summary_within_50_chars(tmp_path, monkeypatch):
 
 
 def test_cleanup_expired_removes_stale(tmp_path, monkeypatch):
-    import datetime
     reg = _make_registry(tmp_path, monkeypatch)
     a = reg.begin("过期暂停A")
     reg.suspend(a["task_id"])
-    reg._tasks[a["task_id"]]["updated_at"] = (datetime.datetime.now() - datetime.timedelta(days=31)).isoformat()
     b = reg.begin("保留已完成B")
     reg.complete(b["task_id"])
-    removed = reg.cleanup_expired(max_days=30)
+    # Current contract is a count window, not a wall-clock age window.
+    reg._tasks[a["task_id"]]["updated_at"] = "2000-01-01T00:00:00"
+    removed = reg.cleanup_expired(max_count=1)
     assert removed == 1
-    assert a["task_id"] not in reg._tasks
+    assert reg._tasks[a["task_id"]]["status"] == "expired"
+    assert reg._tasks[a["task_id"]]["cold_stored"] is True
+    assert a["task_id"] in reg._load_cold_store()
     assert b["task_id"] in reg._tasks
 def test_find_by_intent_fuzzy_match(tmp_path, monkeypatch):
     """v3.9.1 模糊恢复：自然语言按意图检索可恢复任务（无 task_id）"""
@@ -221,7 +267,7 @@ def test_shalou_fallback_parses_hits(tmp_path, monkeypatch):
     pkg = types.ModuleType("shalou")
     pkg.__path__ = []
     mi = types.ModuleType("shalou.diegin_integration")
-    def _fake_search(query, max_results=5):
+    def _fake_search(query, max_results=5, **kwargs):
         return [
             {"text": "A股模拟盘任务记录", "score": 0.8, "space": "raw_chat"},
             {"text": "A股模拟盘任务记录", "score": 0.9, "space": "codex"},  # 双空间重复 → 去重

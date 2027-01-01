@@ -21,6 +21,7 @@ import os
 import re
 import ast
 import copy
+import hashlib
 import functools
 from datetime import datetime, timedelta
 
@@ -32,9 +33,101 @@ def _compile_trigger_ast(expr: str):
     except SyntaxError:
         return None
 
+def _normalize_trigger_expr(expr: str) -> str:
+    """逻辑运算符大小写归一（AND / OR / NOT IN / IN）—— 求值器与写入门**共用单点**，防两处分叉。"""
+    expr = re.sub(r'\bAND\b', 'and', expr, flags=re.IGNORECASE)
+    expr = re.sub(r'\bOR\b', 'or', expr, flags=re.IGNORECASE)
+    expr = re.sub(r'\bNOT\s+IN\b', 'not in', expr, flags=re.IGNORECASE)
+    expr = re.sub(r'\bNOT\b', 'not', expr, flags=re.IGNORECASE)
+    expr = re.sub(r'\bIN\b', 'in', expr, flags=re.IGNORECASE)
+    return expr
+
+
 from typing import List, Dict, Optional, Any
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
+
+
+def _external_audit_readonly_active(require_session: bool = True) -> bool:
+    """Whether an external read-only audit is active.
+
+    Session matching is required for audit-only exemptions. Protected rule
+    writes use ``require_session=False`` so another live session cannot mutate
+    the evidence surface while the external audit is measuring it.
+    """
+    session_id = str(
+        os.environ.get("CODEX_THREAD_ID")
+        or os.environ.get("CODEX_SESSION_ID")
+        or ""
+    ).strip()
+    roots = []
+    if os.environ.get("DGEN_HOME"):
+        roots.append(Path(os.environ["DGEN_HOME"]))
+    if os.environ.get("CODEX_HOME"):
+        roots.append(Path(os.environ["CODEX_HOME"]) / "diegin")
+    roots.append(Path(__file__).resolve().parents[2])
+    state_path = None
+    for root in roots:
+        candidate = root / "var" / "state" / "external_audit_mode.json"
+        if candidate.is_file():
+            state_path = candidate
+            break
+    if state_path is None:
+        return False
+    try:
+        with io.open(state_path, encoding="utf-8-sig") as handle:
+            document = json.load(handle) or {}
+        if not document.get("active"):
+            return False
+        if (
+            require_session
+            and session_id
+            and str(document.get("session_id") or "") != session_id
+        ):
+            return False
+        expires = datetime.fromisoformat(str(document.get("expires_at") or ""))
+        if expires.tzinfo is None:
+            expires = expires.astimezone()
+        return expires > datetime.now().astimezone()
+    except Exception:
+        return False
+
+
+def _audit_protected_rule_write(path: Path) -> bool:
+    if not _external_audit_readonly_active(require_session=False):
+        return False
+    roots = []
+    codex_home = os.environ.get("CODEX_HOME")
+    if codex_home:
+        roots.append(Path(codex_home) / "diegin")
+    source_root = os.environ.get("DGEN_SOURCE_ROOT", "")
+    if source_root:
+        roots.append(Path(source_root))
+    resolved = path.resolve(strict=False)
+    for root in roots:
+        try:
+            resolved.relative_to(root.resolve(strict=False))
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def _audit_log_suppressed_rule_write(path: Path) -> None:
+    codex_home = os.environ.get("CODEX_HOME")
+    if not codex_home:
+        return
+    log_path = Path(codex_home) / "diegin" / "var" / "logs" / "diegin_audit.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        line = "%s [AUDIT-READONLY] suppress_rule_write path=%s\n" % (
+            datetime.now().astimezone().isoformat(),
+            path,
+        )
+        with io.open(log_path, "a", encoding="utf-8", newline="") as handle:
+            handle.write(line)
+    except Exception:
+        pass
 
 
 # ============================================================
@@ -137,6 +230,7 @@ class SuccessPattern:
 
     # 来源
     source: str = "learned"                    # seed | learned | war_game
+    legacy_source: str = ""
     auto_promoted: bool = False
     promoted_from: str = ""
     promoted_at: str = ""
@@ -147,6 +241,34 @@ class SuccessPattern:
     valid_until: str = ""
     last_triggered: str = ""
     triggered_count: int = 0
+    override_count: int = 0
+
+    # Shalou pattern v1 兼容字段
+    # 保留旧 id 作为引用键，canonical_id 作为真源索引；避免迁移中断历史反馈。
+    canonical_id: str = ""
+    schema_id: str = "shalou.pattern.v1"
+    success_context: str = ""
+    key_factors: List[str] = field(default_factory=list)
+    reusable_condition: str = ""
+    validation_status: str = ""
+    status: str = "active"
+    layer: str = "active"
+    domain: str = "general"
+    goal_id: Optional[str] = None
+    created_round: int = 0
+    updated_round: int = 0
+    last_used_round: int = 0
+    active_layer_rounds: int = 30
+    validated_round: int = 0
+    intent_consistency: float = 0.0
+    adopt_count: int = 0
+    veto_count: int = 0
+    offered_count: int = 0
+    delivered_count: int = 0
+    verified_use_count: int = 0
+    regression_count: int = 0
+    superseded_by: str = ""
+    archive_reason: str = ""
 
 
 @dataclass
@@ -159,6 +281,18 @@ class MetaExperience:
     source_review: str = ""
     created_at: str = ""
     confidence: float = 5.0
+    # [S7-01a] 二值收敛字段。必须在此声明：`_load_json` 用 cls(**item) 反序列化，
+    #   JSON 侧多出的键会抛 TypeError，随后被当成「损坏文件」从备份恢复（破坏性）。
+    status: str = ""                 # active | staging | abandoned
+    strength: float = None           # confidence/5.0，clamp [0,1]；None = 无读数（不猜）
+    last_activated_round: int = None
+    converged_round: int = None
+    converge_reason: str = ""
+    status_assigned_round: int = None
+    status_source: str = ""
+    strength_source: str = ""
+    converge_age_rounds_est: int = None
+    converge_age_basis: str = ""
 
 
 @dataclass
@@ -204,6 +338,9 @@ def build_gongqi_suggestions(patterns: list, top_n: int = 5, context: dict = Non
                 "decision": getattr(p, "decision_logic", ""),
                 "confidence": getattr(p, "confidence", 0),
                 "created_at": getattr(p, "created_at", ""),
+                "adopt_count": getattr(p, "adopt_count", 0),
+                "veto_count": getattr(p, "veto_count", 0),
+                "verified_use_count": getattr(p, "verified_use_count", 0),
             }
             _logic = str(getattr(p, "decision_logic", "") or "").strip()
             _conf = float(getattr(p, "confidence", 0) or 0)
@@ -293,6 +430,33 @@ def _json_dumps_context(context: dict) -> str:
         return str(context)
 
 
+def _state_round() -> int:
+    """读取真源轮次；失败返回 0，不猜自然时间。"""
+    try:
+        p = Path(__file__).resolve().parents[2] / "var" / "state" / "self_mirror.json"
+        with open(p, "r", encoding="utf-8") as f:
+            return int((json.load(f) or {}).get("round") or 0)
+    except Exception:
+        return 0
+
+
+def _infer_pattern_domain(pattern: Any) -> str:
+    text = " ".join((
+        str(getattr(pattern, "trigger_scenario", "") or ""),
+        str(getattr(pattern, "trigger_condition", "") or ""),
+        str(getattr(pattern, "decision_logic", "") or ""),
+    )).lower()
+    if any(k in text for k in ("trade", "stock", "transaction", "交易", "仓位", "order_")):
+        return "trading"
+    if any(k in text for k in ("write", "document", "bom", "编码", "文档", "markdown")):
+        return "writing"
+    if any(k in text for k in ("research", "研报", "调研", "分析")):
+        return "research"
+    if any(k in text for k in ("git", "code", "test", "python", "powershell", "代码", "测试")):
+        return "coding"
+    return "general"
+
+
 # ============================================================
 # 规则引擎核心
 # ============================================================
@@ -314,6 +478,9 @@ class RuleEngine:
         self._dirty: set = set()                     # 脏文件跟踪（延迟批量写）
         self.MIN_RULES: dict = {"interception_rules.json": 10, "success_patterns.json": 1}  # 最小规则数阈值（写保护）
         self._shalou = None                          # Shalou 语义记忆引擎（权威存储）
+        # [ACC-OPS-040 2026-09-21] 显式复活登记：_force_reopen 成功则登记在此，
+        #   供 _save_json 的"归档为终态"纠正放行（人工复活要能落地，但不能悄悄发生）
+        self._reopened_ids: set = set()
 
         self._init_shalou()                          # 优先初始化 Shalou
         self._load_all()                             # 加载数据（Shalou优先）
@@ -345,8 +512,18 @@ class RuleEngine:
             pass
 
 
-    def _audit_reopen(self, pattern_id: str, from_status: str, to_status: str):
-        """人工裁决审计：_force_reopen 复活 archived 模式必须留痕（防再生可追溯）"""
+    def _audit_reopen(self, unit_id: str, from_status: str, to_status: str, kind: str = "pattern"):
+        """人工裁决审计：_force_reopen 复活 archived 单元必须留痕（防再生可追溯）
+
+        [ACC-OPS-040 2026-09-21] 补 kind：原实现只写 `pattern=`，而拦截规则(rule)复活同样经过
+        这里 —— 日志会把规则记成模式，事后对账分不清复活的是哪一种。默认 pattern 兼容旧调用；
+        并登记 _reopened_ids 供 JSON 侧终态纠正放行。"""
+        try:
+            if not isinstance(getattr(self, "_reopened_ids", None), set):
+                self._reopened_ids = set()
+            self._reopened_ids.add(unit_id)
+        except Exception:
+            pass
         try:
             _logp = os.path.join(os.path.dirname(__file__), "..", "..", "var", "logs", "diegin_audit.log")
             _logp = os.path.abspath(_logp)
@@ -357,7 +534,7 @@ class RuleEngine:
                 except Exception:
                     pass
                 _line = __import__("datetime").datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] + \
-                    f" [RULE_ENGINE][AUDIT] _force_reopen pattern={pattern_id} {from_status}->{to_status}\n"
+                    f" [RULE_ENGINE][AUDIT] _force_reopen {kind}={unit_id} {from_status}->{to_status}\n"
                 _old = ""
                 try:
                     with io.open(_logp, "r", encoding="utf-8", errors="replace") as _f:
@@ -400,18 +577,26 @@ class RuleEngine:
     HOOK_CONTEXT_TEMPLATES = [
         {"task_type": "pre_tool", "tool_name": "Bash", "blocked_error_type": "",
          "marker_missing": False, "command": "Set-Content -Path a.py -Value x -NoNewline",
-         "text": "Set-Content -Path a.py -Value x -NoNewline", "hook_event_name": "PreToolUse"},
+         "text": "Set-Content -Path a.py -Value x -NoNewline", "hook_event_name": "PreToolUse",
+         "cmd_code": "Set-Content -Path a.py -Value x -NoNewline",
+         "cmdlets_invoked": ["set-content"], "cmd_comments": ""},
         {"task_type": "pre_tool", "tool_name": "Bash", "blocked_error_type": "tool_error_Bash",
          "marker_missing": False, "command": "Get-ChildItem 不存在的路径", "text": "Get-ChildItem 不存在的路径",
-         "hook_event_name": "PreToolUse"},
+         "hook_event_name": "PreToolUse", "cmd_code": "Get-ChildItem 不存在的路径",
+         "cmdlets_invoked": ["get-childitem"], "cmd_comments": ""},
         {"task_type": "pre_tool", "tool_name": "Bash", "blocked_error_type": "command_failure",
-         "marker_missing": False, "command": "& 'E:\\app\\python.exe' run.py", "text": "& 'E:\\app\\python.exe' run.py",
-         "hook_event_name": "PreToolUse"},
+         "marker_missing": False, "command": "& 'E:\\app\\python.exe' run.py",
+         "text": "& 'E:\\app\\python.exe' run.py",
+         "hook_event_name": "PreToolUse", "cmd_code": "& 'E:\\app\\python.exe' run.py",
+         "cmdlets_invoked": ["python"]},
         {"task_type": "user_prompt", "text": "用 WriteAllText 写文件", "prompt": "用 WriteAllText 写文件",
-         "hook_event_name": "UserPromptSubmit"},
+         "hook_event_name": "UserPromptSubmit", "cmd_code": "", "cmdlets_invoked": [], "cmd_comments": ""},
     ]
     # 内置/引擎级字段（安全求值器提供默认值或上下文映射）
+    # [2026-09-15 ACC-OPS-019] cmd_code / cmdlets_invoked 由 shell_lex 单点产出，属**真实钩子字段**（非语义字段）：
+    # 不登记它们会被 P0 字段审计判为「永不命中」而自动归档（实测踩到过）。
     _BUILTIN_FIELDS = {"context", "True", "False", "None", "has_diegin_rule", "reply_unaffected",
+                       "cmd_code", "cmdlets_invoked", "cmd_comments",
                        "domain", "error_type", "op_contains", "prechecked"}
 
     def _trigger_known_fields(self) -> set:
@@ -469,6 +654,11 @@ class RuleEngine:
         import re as _re_bet
         if _re_bet.fullmatch(r'blocked_error_type\s*==\s*["\'][^"\']+["\']', t):
             return issues
+
+        # [ACC-OPS-021] 语法闸门：安全求值器解析不了的 trigger = **恒 False 的静默死规则**
+        # （实测：id/trigger 被 $py=... 片段污染的一条 learned 规则静默失效，且无任何告警）
+        if _compile_trigger_ast(_normalize_trigger_expr(t)) is None:
+            issues.append("[P0] trigger 语法错误（安全求值器无法解析）⇒ 恒不命中·静默死规则；路径反斜杠须双写，或改用引号字面量 / op_contains('片段')")
         names, unknown = self._analyze_trigger_fields(t)
         for f in sorted(unknown):
             issues.append(f"[P0] trigger 引用上下文不存在的字段 '{f}'（钩子真实字段: task_type/tool_name/command/text/prompt/hook_event_name/marker_missing/blocked_error_type），该规则永远无法命中")
@@ -501,12 +691,35 @@ class RuleEngine:
     def _init_shalou(self):
         """懒加载 Shalou 实例"""
         if self._shalou is None:
-            try:
-                from shalou import core as _shalou_core
-                storage = str(Path(os.environ.get("CODEX_HOME", str(Path(__file__).parent.parent.parent)), "shalou"))
-                self._shalou = _shalou_core.Shalou(storage_path=storage, persist=True)
-            except Exception as _e:
-                self._shalou = None
+            # 多会话/定时钩子会共享同一个 Shalou SQLite 库。初始化偶发
+            # "database is locked" 时，旧实现直接吞异常并永久降级本次进程，
+            # 自检随后会把本次瞬时竞争误报成 Shalou 不可用。只对初始化做
+            # 有界重试；持续失败仍保留 None 并显式留痕，不伪造可用状态。
+            _last_error = None
+            for _attempt in range(3):
+                try:
+                    from shalou import core as _shalou_core
+                    storage = str(Path(os.environ.get(
+                        "CODEX_HOME", str(Path(__file__).parent.parent.parent)), "shalou"))
+                    # [ACC-OPS-081 / v1.3.5] 载入收窄：本引擎只读写规范认知空间
+                    #   （规则/模式/元经验/案例原型/目标/实验舱/验证/领域包）；
+                    #   raw_chat/codex/engine_state/legacy state/raw_file 从不参与 ——
+                    #   不收窄时每个钩子进程都白载 4 万单元里 99% 的对话记忆（实测常驻 ~203MB → ~34MB）。
+                    self._shalou = _shalou_core.load_with_retry(
+                        storage_path=storage, persist=True, attempts=3,
+                        spaces=[_shalou_core.Shalou.SPACE_RULE, _shalou_core.Shalou.SPACE_PATTERN,
+                                _shalou_core.Shalou.SPACE_ABSTRACT,
+                                _shalou_core.Shalou.SPACE_CASE_PROTOTYPE, _shalou_core.Shalou.SPACE_GOAL,
+                                _shalou_core.Shalou.SPACE_ANOMALY_VAULT,
+                                _shalou_core.Shalou.SPACE_VERIFICATION, _shalou_core.Shalou.SPACE_TRADE])
+                    return
+                except Exception as _e:
+                    _last_error = _e
+                    if _attempt < 2:
+                        __import__("time").sleep(0.2 * (_attempt + 1))
+            self._shalou = None
+            if _last_error is not None:
+                self._shalou_warn("init-retry-exhausted", _last_error)
 
     def _shalou_sync_all(self, force_status: bool = False):
         """将所有迭进数据同步到 Shalou 语义记忆引擎"""
@@ -537,15 +750,19 @@ class RuleEngine:
         # 1. 规则 → SPACE_RULE
         for r in self._interceptions:
             uid = f"rule_{r.id}"
+            _ldes = ("archived" if _auth_status.get("rule_" + r.id) == "archived"
+                     and r.lifecycle_status in ("active", "staging")
+                     else r.lifecycle_status)
             text = json.dumps({
                 "id": r.id, "trigger": r.trigger_condition,
                 "action": r.action, "severity": r.severity,
-                "confidence": r.confidence, "status": ("archived" if _auth_status.get("rule_" + r.id) == "archived" and r.lifecycle_status in ("active", "staging") else r.lifecycle_status),
+                "confidence": r.confidence, "status": _ldes,
                 "source": r.source, "created": r.created_at,
                 "tags": getattr(r, "tags", []),
                 "boundary_conditions": getattr(r, "boundary_conditions", []) or []
             }, ensure_ascii=False)
-            m.add_unit(text=text, source="diegin_rule", uid=uid, space=m.SPACE_RULE)
+            m.add_unit(text=text, source="diegin_rule", uid=uid,
+                       space=m.SPACE_RULE, status=_ldes)
         # [统一存储] 全量同步后立即提交权威库
         if hasattr(m, "flush"):
             m.flush()
@@ -553,28 +770,32 @@ class RuleEngine:
             m.save()
 
         # 2. 成功模式 → SPACE_PATTERN
+        from shalou.diegin_integration import (
+            memory_write_pattern as _w02_write,
+            pattern_unit_uid as _pattern_uid,
+        )
         for p in self._patterns:
-            uid = f"pat_{p.id}"
-            text = json.dumps({
-                "id": p.id, "name": p.pattern_name, "scene": p.trigger_scenario,
-                "confidence": p.confidence, "status": ("archived" if _auth_status.get("pat_" + p.id) == "archived" and p.lifecycle_status in ("active", "staging") else p.lifecycle_status),
-                "source": p.source,
-                "decision_logic": p.decision_logic or "",
-                "micro_template": p.micro_template or "",
-                "trigger_condition": p.trigger_condition or "",
-                "logic_score": p.logic_score, "outcome_score": p.outcome_score,
-                "triggered_count": p.triggered_count, "auto_promoted": p.auto_promoted,
-                "created_at": p.created_at or "", "last_triggered": p.last_triggered or "",
-                "valid_until": p.valid_until or ""
-            }, ensure_ascii=False)
-            m.add_unit(text=text, source="diegin_pattern", uid=uid, space=m.SPACE_PATTERN)
+            uid = _pattern_uid({"id": p.id, "canonical_id": p.canonical_id})
+            _pdes = ("archived" if _auth_status.get(uid) == "archived"
+                     and p.lifecycle_status in ("active", "staging")
+                     else p.lifecycle_status)
+            payload = self._pattern_shalou_payload(p)
+            if _pdes != payload.get("status"):
+                payload["status"] = _pdes
+                payload["layer"] = "archived" if _pdes == "archived" else payload.get("layer", "active")
+            ack = _w02_write(payload)
+            if not ack.get("ok"):
+                raise RuntimeError("W02 rejected during sync: %s" % ack)
 
 
         # [JSON 权威] 孤儿清理：Shalou 中已不在 JSON 的规则/模式单元删除（防删除项复活）
         if force_status:
             try:
                 _rule_uids = {f"rule_{r.id}" for r in self._interceptions}
-                _pat_uids = {f"pat_{p.id}" for p in self._patterns}
+                _pat_uids = {
+                    _pattern_uid({"id": p.id, "canonical_id": p.canonical_id})
+                    for p in self._patterns
+                }
                 for _spn, _valid in ((m.SPACE_RULE, _rule_uids), (m.SPACE_PATTERN, _pat_uids)):
                     _sp = m.get_space(_spn)
                     if _sp is None:
@@ -585,80 +806,44 @@ class RuleEngine:
             except Exception as _e:
                 self._shalou_warn("shalou-orphan-cleanup", _e)
 
-        # 3. 元经验 → SPACE_ABSTRACT
+        # 3. 元经验 → 通用 codex 归档；abstract 仅允许 W03 举一反三记录
         for meta in self._metas:
             uid = f"meta_{meta.id}"
             if meta.insight:
-                m.add_unit(text=meta.insight, source="diegin_meta", uid=uid, space=m.SPACE_ABSTRACT)
+                m.add_unit(
+                    text=meta.insight,
+                    source="diegin_meta",
+                    uid=uid,
+                    space=m.SPACE_CODEX,
+                    metadata={
+                        "schema": "diegin.meta_experience.v1",
+                        "semantic_kind": "meta_experience",
+                        "writer": "diegin_meta_sync",
+                    },
+                )
 
-        # 4. 同步 strikes/override → SPACE_STATE（L1 2026-09-11：trade 恢复"领域规则包"语义，§2.1）
-        try:
-            _sp = str(Path(__file__).parent.parent.parent / "var" / "state" / "strikes_db.json")
-            if os.path.exists(_sp):
-                    with open(_sp, "r", encoding="utf-8") as _sf:
-                        _sd = json.load(_sf)
-                    self._shalou_sync_strikes(_sd)
-        except Exception:
-            pass
-
-        # 5. 同步阶段状态 → SPACE_STATE
-        try:
-            _sd = {
-                "active_rules": len(self._interceptions),
-                "active_patterns": len(self._patterns),
-                "staging_rules": sum(1 for r in self._interceptions if r.lifecycle_status == "staging"),
-                "last_sync": now
-            }
-            self._shalou_sync_state(_sd)
-        except Exception:
-            pass
+        # v1.3.5: strikes/override/phase are state-layer data.  They are not
+        # copied into the legacy ``state`` semantic space.  Authoritative
+        # runtime flags are written through W09 engine_state and rule rows
+        # through W01 only.
 
         m.save()
 
     def _shalou_sync_strikes(self, strikes_data: dict = None):
-        """同步 strike/override 记录到 SPACE_STATE（运行时状态标志，§2.1；2026-09-11 由 SPACE_TRADE 迁出）"""
-        if self._shalou is None:
-            self._init_shalou()
-        if self._shalou is None:
-            return
-        if not strikes_data:
-            return
-        import json
-        m = self._shalou
-        for error_type, info in strikes_data.items():
-            uid = f"strike_{error_type}"
-            text = json.dumps(info, ensure_ascii=False)
-            unit = m.add_unit(text=text, source="diegin_strike", uid=uid, space=m.SPACE_STATE)
-            if unit:
-                _et_tokens = set(error_type.lower().split("_"))
-                for r in self._interceptions:
-                    _rid_lower = r.id.lower()
-                    _cond_lower = r.trigger_condition.lower()
-                    # 任一 token 匹配规则 ID 或触发条件即建立关系
-                    if any(t in _rid_lower or t in _cond_lower for t in _et_tokens if len(t) > 2):
-                        m.add_relation(uid, f"rule_{r.id}", "strike_affects")
-        # C1: 轻量提交（add_unit/add_relation 已落 SQL 未提交，flush 即提交）
-        if hasattr(m, "flush"):
-            m.flush()
-        else:
-            m.save()
+        """Deprecated: legacy state-space sync is forbidden in v1.3.5."""
+        return {
+            "ok": True,
+            "skipped": "legacy_state_space_removed",
+            "reason": "use state-layer files and W09 engine_state",
+        }
 
     def _shalou_sync_state(self, state_data: dict):
-        """同步阶段状态到 SPACE_STATE"""
-        if self._shalou is None:
-            self._init_shalou()
-        if self._shalou is None:
-            return
-        import json
-        m = self._shalou
-        uid = "current_phase_state"
-        m.add_unit(text=json.dumps(state_data, ensure_ascii=False),
-                   source="diegin_state", uid=uid, space=m.SPACE_STATE)
-        # C1: 轻量提交
-        if hasattr(m, "flush"):
-            m.flush()
-        else:
-            m.save()
+        """Deprecated: legacy state-space sync is forbidden in v1.3.5."""
+        return {
+            "ok": True,
+            "skipped": "legacy_state_space_removed",
+            "reason": "use state-layer files and W09 engine_state",
+        }
 
     # ─── Shalou 权威：新增辅助方法 ───
 
@@ -676,7 +861,13 @@ class RuleEngine:
             "tags": getattr(rule, "tags", []),
             "boundary_conditions": getattr(rule, "boundary_conditions", []) or []
         }, ensure_ascii=False)
-        self._shalou.add_unit(text=text, source="diegin_rule", uid=uid, space=self._shalou.SPACE_RULE)
+        self._shalou.add_unit(
+            text=text,
+            source="diegin_rule",
+            uid=uid,
+            space=self._shalou.SPACE_RULE,
+            status=rule.lifecycle_status,
+        )
         # [统一存储] Shalou 为权威：写后立即 commit，防止进程退出丢数据（JSON 仅为单向镜像）
         if hasattr(self._shalou, "flush"):
             self._shalou.flush()
@@ -865,6 +1056,12 @@ class RuleEngine:
         try:
             with open(filepath, 'r', encoding='utf-8') as f:
                 data = json.load(f)
+            # [ACC-OPS-029 2026-09-19] 容忍「单对象」载荷：写方曾把 1 条内容的数组写成 {...}，
+            #   而 dict 可迭代出「键字符串」-> cls(**"id") -> TypeError，被下面的 except 当作损坏文件
+            #   备份 + 每次加载再 dump 一份 .err_。此处纠形并留痕，避免把写入侧的病转成加载侧的噪音。
+            if isinstance(data, dict):
+                print("[RULE_ENGINE] %s 为单对象载荷(应为数组)，已纠形为 1 条" % filename)
+                data = [data]
             return [cls(**item) for item in data]
         except (json.JSONDecodeError, TypeError, KeyError) as e:
             print(f"[RULE_ENGINE] 加载 {filename} 失败: {e}")
@@ -886,6 +1083,9 @@ class RuleEngine:
         """写归档文件（原子写 + 读回验证）：归档为静态历史，精确反映内存归档集合，
         删除即消失（git 历史仍保留已删记录）。"""
         filepath = self.rules_dir / filename
+        if _audit_protected_rule_write(filepath):
+            _audit_log_suppressed_rule_write(filepath)
+            return
         out = []
         for it in items:
             d = asdict(it) if not isinstance(it, dict) else it
@@ -904,6 +1104,9 @@ class RuleEngine:
         """保存 JSON 文件（写前备份 + 原子写入 + 写后验证 + 阈值保护）"""
         import shutil, datetime as dt
         filepath = self.rules_dir / filename
+        if _audit_protected_rule_write(filepath):
+            _audit_log_suppressed_rule_write(filepath)
+            return
 
         # [L4-防再生] 计数保全：Shalou 权威单元不携带 triggered_count，
         # 任何全量重写(save_all/_rebuild_from_shalou)前从现有 JSON 合并最大计数，防清零
@@ -942,6 +1145,57 @@ class RuleEngine:
             except Exception as _e:
                 print(f"[RULE_ENGINE] count-preserve merge failed: {_e}")
 
+        # [ACC-OPS-040 2026-09-21] JSON 侧同样要有"归档是终态"这道门：
+        #   下面那段分区只看**内存里的 status**，于是内存陈旧(旧进程 active 副本)或任何绕过
+        #   update_* 的写入，都能把归档件搬回主文件并写成 active —— 实测(09-21): 主文件 113 条里
+        #   有 9 条被写成 active、归档文件同步少了 9 条(214→205)，合计 318 不变 ⇒ 只有
+        #   active/archived 一对漂移。此处以**归档文件(磁盘真源)**为准纠正；显式复活(已审计并登记
+        #   _reopened_ids)才放行，并在审计日志留痕(非静默)。
+        if filename == "interception_rules.json":
+            try:
+                _ap = self.rules_dir / "interception_rules_archive.json"
+                _arch_ids = set()
+                _arch_items = []
+                if _ap.exists():
+                    with open(_ap, "r", encoding="utf-8") as _af2:
+                        _arch_items = json.load(_af2)
+                    for _ai in _arch_items:
+                        if isinstance(_ai, dict) and _ai.get("id"):
+                            _arch_ids.add(_ai["id"])
+                _reopened = getattr(self, "_reopened_ids", set()) or set()
+                _fixed = []
+                _in_main_ids = set()
+                for _x in data:
+                    _xid = getattr(_x, "id", None)
+                    if not _xid:
+                        continue
+                    if getattr(_x, "lifecycle_status", "") == "archived":
+                        continue
+                    _in_main_ids.add(_xid)
+                    if _xid in _arch_ids and _xid not in _reopened:
+                        _x.lifecycle_status = "archived"
+                        _fixed.append(_xid)
+                if _fixed:
+                    self._shalou_warn(
+                        "save_json-archive-terminal",
+                        Exception("主文件写入前纠正 %d 条被搬出归档的规则: %s"
+                                  % (len(_fixed), ",".join(sorted(_fixed)[:5])))
+                    )
+                # 显式复活(已审计)的 id 必须同时从归档文件撤掉: 归档是静态历史且重载时 archive 胜,
+                # 不撤掉 = 复活在下一次加载时被静默回滚(实测: t_b 复活后仍留在档 -> 重载又变 archived)。
+                _drop = [x for x in _arch_items
+                         if isinstance(x, dict) and x.get("id") in _reopened
+                         and x.get("id") in _in_main_ids]
+                if _drop:
+                    _kept = [x for x in _arch_items if x not in _drop]
+                    self._write_archive_file("interception_rules_archive.json", _kept)
+                    self._shalou_warn(
+                        "save_json-reopen-drop-archive",
+                        Exception("显式复活 %d 条, 已从归档文件撤出: %s"
+                                  % (len(_drop), ",".join(sorted(d.get("id") for d in _drop)[:5])))
+                    )
+            except Exception as _e:
+                self._shalou_warn("save_json-archive-terminal", _e)
         # [归档分区] archived → *_archive.json，非 archived → 主文件（主文件精简，git 可读）
         if filename in ("interception_rules.json", "success_patterns.json"):
             _arch_name = filename.replace(".json", "_archive.json")
@@ -1106,6 +1360,23 @@ class RuleEngine:
         rule = self.get_interception_by_id(rule_id)
         if not rule:
             return False
+        # [ACC-OPS-040 2026-09-21] L4 防再生补齐：update_pattern 早就有「archived 是终态」这道门，
+        #   update_interception 一直没有 —— 任何调用方(含旧进程内存里的 active 副本)都能把归档
+        #   规则静默搬回 active。实测(09-21): 规则合计 318 未变，但 active 96 / archived 205，
+        #   基线为 87 / 214 —— 差的 9 条正是 ACC-OPS-032 去重整治转归档的重复项被复活，
+        #   家族 active 计数 tool_error_Bash=8 / image_url=3(整治目标各为 1)。现与模式侧同规矩。
+        _cur_status = getattr(rule, "lifecycle_status", "") or ""
+        _new_status = kwargs.get("lifecycle_status")
+        if _new_status and _new_status in ("active", "staging") and _cur_status == "archived":
+            _force = kwargs.pop("_force_reopen", False)
+            if not _force:
+                self._shalou_warn(
+                    "update_interception-reopen-guard",
+                    Exception("拒绝复活 archived 规则 " + rule_id + " -> " + str(_new_status)
+                              + "（需显式 _force_reopen=True）")
+                )
+                return False
+            self._audit_reopen(rule_id, _cur_status, _new_status, kind="rule")
         if "trigger_condition" in kwargs:
             _issues = self._validate_trigger(kwargs["trigger_condition"])
             for _iss in _issues:
@@ -1146,8 +1417,108 @@ class RuleEngine:
 
     # ─── 成功模式 CRUD ───
 
+    def canonicalize_pattern(self, pattern: SuccessPattern) -> SuccessPattern:
+        """补齐 Shalou pattern v1 字段；旧 id 保留以防历史引用断裂。"""
+        if not pattern.canonical_id:
+            seed = "|".join((
+                str(pattern.id or ""),
+                str(pattern.trigger_condition or ""),
+                str(pattern.decision_logic or ""),
+            ))
+            digest = hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
+            rnd = int(pattern.created_round or _state_round() or 0)
+            pattern.canonical_id = f"pattern_{rnd}_{digest}"
+        if pattern.source not in ("攻七",):
+            if not pattern.legacy_source:
+                pattern.legacy_source = str(pattern.source or "")
+            pattern.source = "攻七"
+        pattern.schema_id = "shalou.pattern.v1"
+        pattern.success_context = (
+            str(pattern.success_context or "").strip()
+            or str(pattern.trigger_scenario or "").strip()
+            or str(pattern.pattern_name or "").strip()
+        )
+        pattern.reusable_condition = (
+            str(pattern.reusable_condition or "").strip()
+            or str(pattern.trigger_condition or "").strip()
+            or str(pattern.trigger_scenario or "").strip()
+        )
+        if not pattern.key_factors:
+            factors = []
+            for value in (pattern.pattern_name, pattern.core_capability,
+                          *list(pattern.preconditions or [])[:3]):
+                text = str(value or "").strip()
+                if text and text not in factors:
+                    factors.append(text[:120])
+            pattern.key_factors = factors
+        pattern.status = "archived" if pattern.lifecycle_status == "archived" else "active"
+        pattern.layer = "archived" if pattern.status == "archived" else "active"
+        if not pattern.validation_status:
+            pattern.validation_status = (
+                "verified" if pattern.status == "active" else "archived"
+            )
+        if not pattern.domain:
+            pattern.domain = _infer_pattern_domain(pattern)
+        rnd = _state_round()
+        if rnd:
+            if not pattern.created_round:
+                pattern.created_round = rnd
+            pattern.updated_round = rnd
+            if not pattern.last_used_round:
+                pattern.last_used_round = rnd
+        if not pattern.active_layer_rounds:
+            pattern.active_layer_rounds = 30
+        return pattern
+
+    def _pattern_shalou_payload(self, pattern: SuccessPattern) -> dict:
+        """构造 W02 对应的结构化 payload，供 Shalou metadata 与 JSON 镜像共用。"""
+        self.canonicalize_pattern(pattern)
+        return {
+            "id": pattern.id,
+            "canonical_id": pattern.canonical_id,
+            "schema_id": pattern.schema_id,
+            "name": pattern.pattern_name,
+            "source": pattern.source,
+            "legacy_source": pattern.legacy_source,
+            "success_context": pattern.success_context,
+            "key_factors": pattern.key_factors,
+            "reusable_condition": pattern.reusable_condition,
+            "confidence": pattern.confidence,
+            "status": pattern.status,
+            "layer": pattern.layer,
+            "validation_status": pattern.validation_status,
+            "domain": pattern.domain,
+            "goal_id": pattern.goal_id,
+            "created_round": pattern.created_round,
+            "updated_round": pattern.updated_round,
+            "last_used_round": pattern.last_used_round,
+            "active_layer_rounds": pattern.active_layer_rounds,
+            "validated_round": pattern.validated_round,
+            "intent_consistency": pattern.intent_consistency,
+            "trigger_condition": pattern.trigger_condition or "",
+            "trigger_scenario": pattern.trigger_scenario,
+            "decision_logic": pattern.decision_logic or "",
+            "micro_template": pattern.micro_template or "",
+            "logic_score": pattern.logic_score,
+            "outcome_score": pattern.outcome_score,
+            "auto_promoted": pattern.auto_promoted,
+            "adopt_count": pattern.adopt_count,
+            "veto_count": pattern.veto_count,
+            "offered_count": pattern.offered_count,
+            "delivered_count": pattern.delivered_count,
+            "verified_use_count": pattern.verified_use_count,
+            "regression_count": pattern.regression_count,
+            "triggered_count": pattern.triggered_count,
+            "created_at": pattern.created_at or "",
+            "last_triggered": pattern.last_triggered or "",
+            "valid_until": pattern.valid_until or "",
+            "superseded_by": pattern.superseded_by,
+            "archive_reason": pattern.archive_reason,
+        }
+
     def add_pattern(self, pattern: SuccessPattern) -> str:
         """添加成功模式（同步写 Shalou 权威源，与 update_pattern 一致）"""
+        self.canonicalize_pattern(pattern)
         if getattr(pattern, "trigger_condition", ""):
             self._guard_trigger(pattern.id, pattern.trigger_condition, "pattern")
         if not pattern.id:
@@ -1170,28 +1541,11 @@ class RuleEngine:
         try:
             if self._shalou is None:
                 self._init_shalou()
-            if self._shalou:
-                import json as _j
-                _m = self._shalou
-                _uid = f"pat_{pattern.id}"
-                _text = _j.dumps({
-                    "id": pattern.id, "name": pattern.pattern_name, "scene": pattern.trigger_scenario,
-                    "confidence": pattern.confidence, "status": pattern.lifecycle_status,
-                    "source": pattern.source,
-                    "decision_logic": pattern.decision_logic or "",
-                    "micro_template": pattern.micro_template or "",
-                    "trigger_condition": pattern.trigger_condition or "",
-                    "logic_score": pattern.logic_score, "outcome_score": pattern.outcome_score,
-                    "triggered_count": pattern.triggered_count, "auto_promoted": pattern.auto_promoted,
-                    "created_at": pattern.created_at or "", "last_triggered": pattern.last_triggered or "",
-                    "valid_until": pattern.valid_until or ""
-                }, ensure_ascii=False)
-                _m.add_unit(text=_text, source="diegin_pattern", uid=_uid, space=_m.SPACE_PATTERN)
-                # 写后立即 commit，防止进程退出丢数据（与 _sync_one_rule_to_shalou 一致）
-                if hasattr(_m, "flush"):
-                    _m.flush()
-                else:
-                    _m.save()
+            payload = self._pattern_shalou_payload(pattern)
+            from shalou.diegin_integration import memory_write_pattern
+            ack = memory_write_pattern(payload)
+            if not ack.get("ok"):
+                raise RuntimeError("W02 rejected: %s" % ack)
         except Exception as _e:
             self._shalou_warn("add_pattern", _e)
         return pattern.id
@@ -1237,7 +1591,10 @@ class RuleEngine:
                 if self._shalou is not None:
                     _db = getattr(self._shalou, "_db", None)
                     if _db is not None:
-                        _uid = f"pat_{pattern_id}"
+                        from shalou.diegin_integration import (
+                            pattern_unit_uid as _pattern_uid,
+                        )
+                        _uid = _pattern_uid({"id": pattern_id})
                         _row = _db.execute("SELECT text FROM memory_units WHERE uid=?", (_uid,)).fetchone()
                         if _row:
                             import json as _aj
@@ -1250,44 +1607,17 @@ class RuleEngine:
         for key, value in kwargs.items():
             if hasattr(pattern, key):
                 setattr(pattern, key, value)
+        self.canonicalize_pattern(pattern)
         self._save_json("success_patterns.json", self._patterns)
         # 同步 Shalou 权威单元（幂等 uid）
         try:
             if self._shalou is None:
                 self._init_shalou()
-            if self._shalou:
-                import json as _j
-                _m = self._shalou
-                _uid = f"pat_{pattern.id}"
-                _status_out = kwargs.get("lifecycle_status")
-                if not _status_out:
-                    # 权威状态保护：未显式改状态 → 保留 Shalou 现有权威状态（防旧进程内存覆盖）
-                    try:
-                        _db = getattr(_m, "_db", None)
-                        if _db is not None:
-                            _row = _db.execute("SELECT text FROM memory_units WHERE uid=?", (_uid,)).fetchone()
-                            if _row:
-                                _status_out = _j.loads(_row[0]).get("status", pattern.lifecycle_status)
-                    except Exception:
-                        _status_out = pattern.lifecycle_status
-                _text = _j.dumps({
-                    "id": pattern.id, "name": pattern.pattern_name, "scene": pattern.trigger_scenario,
-                    "confidence": pattern.confidence, "status": _status_out or pattern.lifecycle_status,
-                    "source": pattern.source,
-                    "decision_logic": pattern.decision_logic or "",
-                    "micro_template": pattern.micro_template or "",
-                    "trigger_condition": pattern.trigger_condition or "",
-                    "logic_score": pattern.logic_score, "outcome_score": pattern.outcome_score,
-                    "triggered_count": pattern.triggered_count, "auto_promoted": pattern.auto_promoted,
-                    "created_at": pattern.created_at or "", "last_triggered": pattern.last_triggered or "",
-                    "valid_until": pattern.valid_until or ""
-                }, ensure_ascii=False)
-                _m.add_unit(text=_text, source="diegin_pattern", uid=_uid, space=_m.SPACE_PATTERN)
-                # 写后立即 commit，防止进程退出丢数据
-                if hasattr(_m, "flush"):
-                    _m.flush()
-                else:
-                    _m.save()
+            payload = self._pattern_shalou_payload(pattern)
+            from shalou.diegin_integration import memory_write_pattern
+            ack = memory_write_pattern(payload)
+            if not ack.get("ok"):
+                raise RuntimeError("W02 rejected: %s" % ack)
         except Exception:
             pass
         return True
@@ -1302,7 +1632,12 @@ class RuleEngine:
                     if self._shalou is None:
                         self._init_shalou()
                     if self._shalou:
-                        self._shalou.remove_unit(f"pat_{pattern_id}")
+                        from shalou.diegin_integration import (
+                            pattern_unit_uid as _pattern_uid,
+                        )
+                        self._shalou.remove_unit(
+                            _pattern_uid({"id": pattern_id})
+                        )
                 except Exception:
                     pass
                 return True
@@ -1350,11 +1685,7 @@ class RuleEngine:
     C1_ALWAYS_BUCKETS = frozenset(t[len("domain_"):] for t in C1_DOMAIN_ALWAYS_TAGS)
     C1_DOMAIN_CAP = 15
     # 资金/交易强词：命中即视为"无法安全判定任务域" → 不裁剪（fail-open 防漏拦）
-    C1_MONEY_HINTS = ("涨停", "追涨", "扫板", "打板", "连板", "炸板", "回踩", "低吸", "满仓", "重仓",
-                      "仓位", "梭哈", "押注", "死扛", "摊平", "补仓", "被套", "止损", "回撤", "熔断",
-                      "爆亏", "跌破", "破位", "跌停", "龙虎榜", "净买入", "资金流入", "复盘", "收盘",
-                      "清仓", "平仓", "建仓", "加仓", "减仓", "连亏", "亏麻", "追高", "股票", "股价",
-                      "交易", "模拟盘", "账户", "涨停板", "股票池")
+    C1_MONEY_HINTS = ("付款", "支付", "转账", "下单", "购买", "出售", "账户", "资金", "合同", "签署", "删除", "覆盖")
     # 保守分类：仅对"非资金"文本做 dev_data/writing/cost_ops 判定（高置信词命中才生效）
     C1_DOMAIN_HINTS = {
         "dev_data": ("bom", "encoding", "json", "set-content", "writealltext", "out-file",
@@ -1380,7 +1711,7 @@ class RuleEngine:
         return ctx_domain in buckets
 
     def _rule_bucket_tags(self, rule_tags: List[str]) -> set:
-        """返回规则 tags 中的 6 桶域桶名集合（旧 domain_ashare_* 等非桶 tag 忽略）"""
+        """返回规则 tags 中的 6 桶域桶名集合（旧自定义领域 tag 忽略）"""
         return {t[len("domain_"):] for t in (rule_tags or []) if t in self.C1_DOMAIN_TAGS}
 
     def _infer_context_domain(self, context: Dict[str, Any]) -> Optional[str]:
@@ -1609,6 +1940,41 @@ class RuleEngine:
                 count += 1
         return count
 
+    def _audit_eval_failure(self, cond: str, context: dict):
+        """[ACC-OPS-022 2026-09-15] 安全求值器异常留痕：引擎缺陷必须可见，不得静默。
+        同一表达式重复失败只记首次（去重），防日志被单点噪声灌满。"""
+        try:
+            _logp = os.path.join(os.path.dirname(__file__), "..", "..", "var", "logs", "diegin_audit.log")
+            _logp = os.path.abspath(_logp)
+            if not os.path.isdir(os.path.dirname(_logp)):
+                return
+            _st = os.path.abspath(os.path.join(os.path.dirname(_logp), "..", "state", "rule_engine_eval_fail.txt"))
+            _last = ""
+            try:
+                with io.open(_st, "r", encoding="utf-8") as _f:
+                    _last = (_f.read() or "").strip()
+            except Exception:
+                _last = ""
+            if _last == cond:
+                return
+            try:
+                with io.open(_st, "w", encoding="utf-8") as _f:
+                    _f.write(cond)
+            except Exception:
+                pass
+            _line = __import__("datetime").datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] + \
+                " [RULE_ENGINE][WARN] safe_evaluate failed, fallback=deny cond=" + str(cond)[:200] + chr(10)
+            _old = ""
+            try:
+                with io.open(_logp, "r", encoding="utf-8", errors="replace") as _f:
+                    _old = _f.read()
+            except Exception:
+                pass
+            with io.open(_logp, "w", encoding="utf-8") as _f:
+                _f.write(_line + _old)
+        except Exception:
+            pass
+
     def _match_condition(self, condition: str, context: Dict[str, Any]) -> bool:
         """
         匹配条件表达式（安全版·无 eval）
@@ -1633,20 +1999,15 @@ class RuleEngine:
         except Exception:
             pass
 
-        # ── 回退：'x' in context 精确检查 ──
-        # AST 无法将 'context' 解析为 dict 变量，导致 'x' in context 永远 False
-        # 解决方法：手动检查含有 "in context" 的表达式
-        try:
-            if "' in context" in cond or '" in context' in cond:
-                ctx_str_lower = str(context).lower()
-                quoted = re.findall(r"'([^']+)' in context", cond)
-                for pair in quoted:
-                    q = pair[0] if pair[0] else pair[1]
-                    if q.lower() in ctx_str_lower:
-                        return True
-                return False
-        except Exception:
-            pass
+                # ── 回退：安全求值器异常 → 保守判否 + 留痕（不再凭残缺信息拦截）──
+        # [ACC-OPS-022 2026-09-15 根治] 原回退有两处致命缺陷，实测致**全库规则对任意命令恒命中**：
+        #   ① findall('... in context') 返回 str 列表，pair[0] 取到的是**首字符**（stdin -> s）；
+        #      而 str(context) 必含 cmdlets_invoked 里的 s => 该子句恒真；叠加 AST 路径已死
+        #      （_re NameError），全部规则的判定都被退化到这条恒真路径上。
+        #   ② 循环「任一命中即 True」合并，把 and 静默降级为 or（stdin 与 json 不再合取）。
+        # 求值器异常属**引擎缺陷**：正确处置是放行并留痕，绝不凭残缺信息阻断。
+        self._audit_eval_failure(cond, context)
+        return False
         
         # ── 回退：关键词模糊匹配（仅用于纯关键词） ──
         try:
@@ -1666,13 +2027,8 @@ class RuleEngine:
         """基于 AST 的安全布尔表达式求值（完全替代 eval()）"""
         import ast
 
-        # 标准化逻辑运算符（大小写不敏感：AND/And/OR/Or 均可）
-        import re as _re
-        expr = _re.sub(r'\bAND\b', 'and', expr, flags=_re.IGNORECASE)
-        expr = _re.sub(r'\bOR\b', 'or', expr, flags=_re.IGNORECASE)
-        expr = _re.sub(r'\bNOT\s+IN\b', 'not in', expr, flags=_re.IGNORECASE)
-        expr = _re.sub(r'\bNOT\b', 'not', expr, flags=_re.IGNORECASE)
-        expr = _re.sub(r'\bIN\b', 'in', expr, flags=_re.IGNORECASE)
+        # 标准化逻辑运算符（单点实现，见 _normalize_trigger_expr）
+        expr = _normalize_trigger_expr(expr)
 
         # 构建变量作用域
         scope = {}
@@ -1716,8 +2072,8 @@ class RuleEngine:
         scope_keys = set(scope.keys())
 
         # 小写布尔归一：true/false -> True/False（在 AST 转换前，用词边界替换避免误伤字符串）
-        expr = _re.sub(r'\btrue\b', 'True', expr)
-        expr = _re.sub(r'\bfalse\b', 'False', expr)
+        expr = re.sub(r'\btrue\b', 'True', expr)
+        expr = re.sub(r'\bfalse\b', 'False', expr)
         # 解析 AST（lru_cache 缓存标准化后的语法树，避免每次匹配重复 parse；
         # 返回副本供 BareWordToConstant 就地变换，防共享缓存树被污染）
         tree = _compile_trigger_ast(expr)
