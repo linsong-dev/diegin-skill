@@ -71,7 +71,7 @@ def record(rule_id, amount, reason="") -> None:
 
 
 def cap(rule_id, proposed_up):
-    """P6 正向调权前调用：返回允许的最大上调幅度 min(proposed, 0.5 * 近窗守三下调总和)"""
+    """P6 正向调权前调用：按 p6.defend3_ratio_cap 计算允许上调幅度。"""
     try:
         proposed = float(proposed_up)
         if proposed <= 0 or not rule_id:
@@ -81,7 +81,19 @@ def cap(rule_id, proposed_up):
         total = float(entry.get("total_recent", 0) or 0) if isinstance(entry, dict) else 0
         if total <= 0:
             return proposed_up
-        limit = round(total * P6_MAX_RATIO, 4)
+        ratio = P6_MAX_RATIO
+        try:
+            import thresholds as _thresholds
+            _v = _thresholds.get_config(
+                "p6.defend3_ratio_cap",
+                P6_MAX_RATIO,
+            )
+            _ratio = float(_v)
+            if 0.3 <= _ratio <= 0.7:
+                ratio = _ratio
+        except Exception:
+            ratio = P6_MAX_RATIO
+        limit = round(total * ratio, 4)
         return min(proposed, limit)
     except Exception:
         return proposed_up

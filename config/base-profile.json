@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "profile": "runtime-base",
+  "doc_truth_optional": true,
+  "spec_baseline": "1.3.5"
+}

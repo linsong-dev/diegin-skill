@@ -18,6 +18,17 @@ function Add-NoBOMLog {
                 Move-Item $Path $arc -Force
             }
         }
+        # [v1.3.1 S3-07] 审计行前缀（trace 行 seq=- ，不分配全局 event_seq）。
+        if ($Message -notmatch '\[round=') {
+            $__rd = 0
+            try {
+                if (Get-Command Get-DgenRoundLazy -ErrorAction SilentlyContinue) { $__rd = Get-DgenRoundLazy } else {
+                    $__smf = Join-Path (Split-Path (Split-Path $Path -Parent) -Parent) "state\self_mirror.json"
+                    if (Test-Path $__smf) { $__rd = [int](([System.IO.File]::ReadAllText($__smf, $script:utf8NoBOM) | ConvertFrom-Json).round) }
+                }
+            } catch {}
+            $Message = "[round=$__rd seq=-] " + $Message
+        }
         [System.IO.File]::AppendAllText($Path,"$ts $Message`r`n",$script:utf8NoBOM)
     } finally {
         $mtx.ReleaseMutex()

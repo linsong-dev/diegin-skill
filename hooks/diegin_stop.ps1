@@ -48,6 +48,17 @@ function Add-NoBOMLog {
                 Move-Item $Path $arc -Force
             }
         }
+        # [v1.3.1 S3-07] 审计行前缀（trace 行 seq=- ，不分配全局 event_seq）。
+        if ($Message -notmatch '\[round=') {
+            $__rd = 0
+            try {
+                if (Get-Command Get-DgenRoundLazy -ErrorAction SilentlyContinue) { $__rd = Get-DgenRoundLazy } else {
+                    $__smf = Join-Path (Split-Path (Split-Path $Path -Parent) -Parent) "state\self_mirror.json"
+                    if (Test-Path $__smf) { $__rd = [int](([System.IO.File]::ReadAllText($__smf, $script:utf8NoBOM) | ConvertFrom-Json).round) }
+                }
+            } catch {}
+            $Message = "[round=$__rd seq=-] " + $Message
+        }
         [System.IO.File]::AppendAllText($Path,"$ts $Message`r`n",$script:utf8NoBOM)
     } finally {
         $mtx.ReleaseMutex()
@@ -63,6 +74,20 @@ function Read-PhaseState {
     if(-not(Test-Path $g_sf)){return $null}
 
     try{$r=[System.IO.File]::ReadAllText($g_sf,$script:utf8NoBOM);return($r|ConvertFrom-Json)}catch{}return $null
+
+}
+
+
+
+function Get-CurrentPhaseSummary {
+
+    param($State)
+
+    if(-not $State -or -not $State.phases){return ""}
+
+    $names=$State.phases.PSObject.Properties | ForEach-Object{$_.Name} | Where-Object{$_ -ne "stop_verification"}
+
+    return (($names | ForEach-Object{"$_=$($State.phases.$_.status)"}) -join " | ")
 
 }
 
@@ -110,6 +135,102 @@ $auditLog=Join-Path $g_pr "var\logs\diegin_audit.log"
 
 $time=Get-Date -Format "yyyy-MM-dd HH:mm:ss.fff"
 
+# Stop 载荷只读取一次，用于把验证记录绑定到同一 Episode。
+$hookInput = $null
+$hookSessionId = ""
+$hookTurnId = ""
+try {
+    $hookRaw = [System.IO.StreamReader]::new([System.Console]::OpenStandardInput()).ReadToEnd()
+    if ($hookRaw) {
+        $hookInput = $hookRaw | ConvertFrom-Json
+        if ($hookInput.session_id) { $hookSessionId = [string]$hookInput.session_id }
+        if (-not $hookSessionId -and $hookInput.thread_id) { $hookSessionId = [string]$hookInput.thread_id }
+        if ($hookInput.turn_id) { $hookTurnId = [string]$hookInput.turn_id }
+    }
+} catch {
+    Add-NoBOMLog -Path $auditLog -Message "$time [HOOK:Stop] INPUT_PARSE_ERROR=$($_.Exception.Message)"
+}
+
+$stableSessionId = $env:CODEX_THREAD_ID
+if (-not $stableSessionId) { $stableSessionId = $env:CODEX_SESSION_ID }
+if (-not $stableSessionId) { $stableSessionId = $hookSessionId }
+if ($stableSessionId) { $hookSessionId = [string]$stableSessionId }
+
+function Invoke-DieginEpisodeValidation {
+    # sync.ps1 owns deployment; this gate owns runtime finalization.
+    $pending = Join-Path $g_pr "var\state\dgen_validation_pending.json"
+    $marker = Join-Path $g_pr "var\state\dgen_validation_wire_error.json"
+    if (Test-Path -LiteralPath $marker) {
+        try {
+            $wire = Get-Content -LiteralPath $marker -Raw -Encoding UTF8 | ConvertFrom-Json
+            if (-not $hookSessionId -or -not $wire.session_id -or [string]$wire.session_id -eq $hookSessionId) {
+                return [PSCustomObject]@{
+                    status = "failed"
+                    delivery = "blocked"
+                    validation_id = ""
+                    failure_reason = "validation_mark_error: $($wire.reason)"
+                }
+            }
+        } catch {
+            return [PSCustomObject]@{
+                status = "failed"
+                delivery = "blocked"
+                validation_id = ""
+                failure_reason = "validation_wire_state_unreadable"
+            }
+        }
+    }
+    if (-not (Test-Path -LiteralPath $pending)) {
+        return [PSCustomObject]@{status="none";delivery="normal";validation_id="";failure_reason=""}
+    }
+    $validator = Join-Path $g_pr "engine\change_validation.py"
+    if (-not (Test-Path -LiteralPath $validator) -or -not (Test-Path -LiteralPath $pythonExe)) {
+        return [PSCustomObject]@{
+            status = "failed"
+            delivery = "blocked"
+            validation_id = ""
+            failure_reason = "validation_runtime_missing"
+        }
+    }
+    $payload = @{
+        session_id = $hookSessionId
+        turn_id = $hookTurnId
+        payload = $hookInput
+    } | ConvertTo-Json -Depth 20 -Compress
+    try {
+        $raw = ($payload | & $pythonExe $validator finalize --session-id $hookSessionId --turn-id $hookTurnId 2>&1 | Out-String).Trim()
+        $result = $null
+        try { $result = $raw | ConvertFrom-Json } catch {
+            $jsonLine = ($raw -split "`r?`n" | Where-Object { $_.TrimStart().StartsWith("{") } | Select-Object -Last 1)
+            if ($jsonLine) { $result = $jsonLine | ConvertFrom-Json }
+        }
+        if (-not $result) {
+            return [PSCustomObject]@{
+                status = "failed"
+                delivery = "blocked"
+                validation_id = ""
+                failure_reason = ("validation_output_unparseable: " + $raw.Substring(0, [Math]::Min(300, $raw.Length)))
+            }
+        }
+        if ($result.status -eq "passed") {
+            if (Test-Path -LiteralPath $marker) { Remove-Item -LiteralPath $marker -Force }
+            Add-NoBOMLog -Path $auditLog -Message "$time [B1-CHANGE] finalized episode=$($result.episode_id) validation=$($result.validation_id) binding=$($result.binding_kind) state=$($result.state_hash)"
+        } elseif ($result.status -eq "failed") {
+            Add-NoBOMLog -Path $auditLog -Message "$time [B1-CHANGE] BLOCKED episode=$($result.episode_id) validation=$($result.validation_id) binding=$($result.binding_kind) reason=$($result.failure_reason)"
+        }
+        return $result
+    } catch {
+        return [PSCustomObject]@{
+            status = "failed"
+            delivery = "blocked"
+            validation_id = ""
+            failure_reason = "validation_invocation_error: $($_.Exception.Message)"
+        }
+    }
+}
+
+$episodeValidation = Invoke-DieginEpisodeValidation
+
 
 
 $state=Read-PhaseState
@@ -132,11 +253,38 @@ if($state -and $state.phases){
 
 $summary=""
 
-if($state -and $state.phases){$names=$state.phases.PSObject.Properties|ForEach-Object{$_.Name};$summary=($names|ForEach-Object{"$_=$($state.phases.$_.status)"})-join" | "}
+$summary=Get-CurrentPhaseSummary -State $state
+
+if($episodeValidation.status -eq "failed"){
+    $integrity = "VALIDATION_FAILED"
+    $summary = "validation=failed | " + $summary
+} elseif($episodeValidation.status -eq "passed"){
+    $summary = "validation=passed:$($episodeValidation.validation_id) | " + $summary
+}
 
 
+if($integrity -eq "VALIDATION_FAILED"){
 
-if($integrity -eq "NO_STATE" -or -not $state){
+    $failureDetail = [string]$episodeValidation.failure_reason
+    if($failureDetail -eq "episode_identity_missing"){
+        $failureDetail = "episode_identity_missing（既无 task_id，也无完整 session_id/turn_id）"
+    }
+    $reason = "代码变更验证失败，Episode 不得以正常状态交付: " + $failureDetail
+
+    Add-NoBOMLog -Path $auditLog -Message "$time [HOOK:Stop] VALIDATION_FAILED | $reason"
+
+    Write-PhaseState -Phase "stop_verification" -Status "validation_failed" -Data @{
+        integrity=$integrity
+        summary=$summary
+        validation_id=$episodeValidation.validation_id
+        failure_reason=$episodeValidation.failure_reason
+    }
+
+    @{decision="block";reason=$reason} | ConvertTo-Json -Compress
+
+    exit 0
+
+}elseif($integrity -eq "NO_STATE" -or -not $state){
 
     Add-NoBOMLog -Path $auditLog -Message "$time [HOOK:Stop] CLEAN_NO_TASK"
 
@@ -157,7 +305,10 @@ if($integrity -eq "NO_STATE" -or -not $state){
 # ── 恒常门：会话结束挂起最近任务（保活可恢复，写侧接线） ──
 try {
     if (Test-Path $pythonExe) {
-        $constancyOut = & $pythonExe $enginePy constancy_suspend_latest 2>&1 | Out-String
+        $constancySession = $env:CODEX_THREAD_ID
+        if (-not $constancySession) { $constancySession = $env:CODEX_SESSION_ID }
+        if (-not $constancySession) { $constancySession = $hookSessionId }
+        $constancyOut = & $pythonExe $enginePy constancy_suspend_latest $constancySession 2>&1 | Out-String
         $constancyOut = $constancyOut.Trim()
         if ($constancyOut) { Add-NoBOMLog -Path $auditLog -Message "$time [HOOK:Stop] CONSTANCY $constancyOut" }
     }
@@ -271,3 +422,8 @@ if (Test-Path $shalouBridge) {
     if ($shalouText.Length -gt 500) { $shalouText = $shalouText.Substring(0, 500) }
     $null = & $pythonExe $shalouBridge record stop $shalouText 2>&1
 }
+
+# ---- [P0-2 2026-10-04 全去时间化 · G1 入口固化] 到期 JOB 惰性执行已迁出 Stop ----
+# 原 W3-2 挂在 Stop；按规范 §5.7，触发点必须是 SessionStart / UserPromptSubmit（计轮事件）。
+# Stop 是回合收尾、不推进轮次 ⇒ 此处不再触发调度（判据④：收尾日志不再出现调度批次标记）。
+# 现行挂载：diegin_session_start.ps1 与 diegin_pre_reply.ps1。

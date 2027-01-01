@@ -4,10 +4,11 @@
 # 本文件从未生效，保留仅作历史参考。原因（实测）：
 #   1) Codex 不读取 <CODEX_HOME>\diegin\config\requirements.toml；
 #      实际生效的钩子注册在 <CODEX_HOME>\hooks.json
-#      （6 条：SessionStart / PreToolUse / UserPromptSubmit / PostToolUse /
-#        PostCompact / Stop），由 <CODEX_HOME>\config.toml [hooks.state] 登记 trusted_hash。
+#      （8 条：SessionStart / PreToolUse / UserPromptSubmit / PostToolUse /
+#        PostCompact / SubagentStart / SubagentStop / Stop），
+#      由 <CODEX_HOME>\config.toml [hooks.state] 登记 trusted_hash。
 #   2) 下方 windows_managed_dir 与 command_windows 指向 %USERPROFILE%\.codex\diegin\hooks，
-#      而本机 $env:USERPROFILE\.codex 不存在 ⇒ 下列 5 条 managed hooks 从未执行，
+#      而本机 $env:USERPROFILE\.codex 不存在 ⇒ 下列 managed hooks 从未执行，
 #      allow_managed_hooks_only = true 形同虚设。
 # 如需启用 managed hooks：请改 <CODEX_HOME>\hooks.json 并在 <CODEX_HOME>\config.toml
 # 的 [hooks.state] 登记；不要在本文件修改（本文件已无读取方）。
@@ -21,7 +22,7 @@ hooks = true
 windows_managed_dir = '%USERPROFILE%\.codex\diegin\hooks'
 
 [[hooks.SessionStart]]
-matcher = "startup|resume"
+matcher = "startup|resume|clear"
 
 [[hooks.SessionStart.hooks]]
 type = "command"
@@ -54,6 +55,33 @@ type = "command"
 command_windows = 'powershell -ExecutionPolicy Bypass -File "%USERPROFILE%\.codex\diegin\hooks\diegin_post_tool.ps1"'
 timeout = 30
 statusMessage = "Diegin PostToolUse"
+
+[[hooks.PostCompact]]
+matcher = ".*"
+
+[[hooks.PostCompact.hooks]]
+type = "command"
+command_windows = 'powershell -ExecutionPolicy Bypass -File "%USERPROFILE%\.codex\diegin\hooks\diegin_post_compact.ps1"'
+timeout = 30
+statusMessage = "Diegin PostCompact"
+
+[[hooks.SubagentStart]]
+matcher = ".*"
+
+[[hooks.SubagentStart.hooks]]
+type = "command"
+command_windows = 'powershell -ExecutionPolicy Bypass -File "%USERPROFILE%\.codex\diegin\hooks\diegin_subagent_start.ps1"'
+timeout = 30
+statusMessage = "Diegin SubagentStart"
+
+[[hooks.SubagentStop]]
+matcher = ".*"
+
+[[hooks.SubagentStop.hooks]]
+type = "command"
+command_windows = 'powershell -ExecutionPolicy Bypass -File "%USERPROFILE%\.codex\diegin\hooks\diegin_subagent_stop.ps1"'
+timeout = 30
+statusMessage = "Diegin SubagentStop"
 
 [[hooks.Stop]]
 

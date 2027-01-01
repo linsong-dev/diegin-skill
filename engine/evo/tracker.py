@@ -9,7 +9,79 @@ from datetime import datetime
 from typing import Dict, Optional, Any
 
 from rule_engine import InterceptionRule, SuccessPattern, RuleEngine
-import os, json
+import os, json, io, re
+
+
+def cause_signature(error_type, detail):
+    """[ACC-OPS-118 2026-10-14] 一二不过三·**成因签名**（把「桶」拆成「成因」）。
+
+    为什么需要：`command_failure` 是「任意非零退出」的**桶**（catch-all）——「路径猜错」「命令名写错」
+    「自检脚本 assert 失败」「真失误」全落在同一个 `error_type` 上 ⇒ 三次**互不相干**的失误被当成
+    「同一错误复发三次」并升级为全通道冻结（2026-10-14 实测两次）。律令本义是「同一**错误**」的三次。
+
+    口径：归一化命令类（可执行/cmdlet 名 ＋ 形状摘要）＋ 错型。
+      · 引号内容 → `<s>`、十六进制 → `<hex>`、数字 → `<n>`（形状摘要，避免每次调用的字面量造成假异因）；
+      · **不含**时间戳（ACC-OPS-033：模式 id 内含时间戳 ⇒ 同类每次复发都新建副本）。
+
+    返回 `None` = **不可判**（缺错型／缺任何可辨识证据）⇒ 调用方按独立 `unresolvable` 处理
+    （既不升级、也不静默丢弃）。
+    """
+    _et = (error_type or "").strip().lower()
+    if not _et:
+        return None
+    _d = (detail or "").strip()
+    if not _d:
+        return None
+    _m = re.search(r"\bcmd=(.*)", _d, re.S)
+    _body = _m.group(1) if _m else _d
+    _lines = _body.splitlines()
+    _head = _lines[0][:160] if _lines else ""
+    _head = re.sub(r"\"[^\"]*\"|'[^']*'", "<s>", _head)
+    _head = re.sub(r"0x[0-9a-fA-F]+", "<hex>", _head)
+    _head = re.sub(r"\d+", "<n>", _head)
+    _head = re.sub(r"\s+", " ", _head).strip().lower()
+    if not _head:
+        return None
+    _toks = _head.split(" ")
+    return _et + "|" + (_toks[0] if _toks else "") + "|" + _head[:80]
+
+
+def _diag_round_tag():
+    """[v1.3.1 S8-10] 审计正文行的 `[round= seq=]` 前缀 —— C-05 判据量的是「时间戳开头的正文行是否
+    带本轮标记」。tracker 的 C1 计数合并诊断行此前**不带前缀**（实测当期窗口 3 行漏网）⇒ 写入端补齐。
+    读不到轮次 ⇒ 返回空串：**不猜、不写假轮次**（宁缺勿假）。"""
+    try:
+        p = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..",
+                                         "var", "state", "self_mirror.json"))
+        v = json.load(io.open(p, encoding="utf-8-sig")).get("round")
+        return "[round=%d seq=-] " % int(v) if v else ""
+    except Exception:
+        return ""
+
+
+def _diag(msg):
+    """诊断输出统一走**审计日志**（ACC-OPS-021）。
+
+    为什么不 print / 不写 stderr：钩子以 `& $python call_diegin.py ... 2>&1` 抓取引擎输出，
+    **stdout 与 stderr 都会汇入契约解析通道**；一旦混入非 JSON 文本，`contract.py` 的
+    `json.loads` 失败即按契约 **fail-open 放行** —— 那一刻所有 block 规则整体失效（静默）。
+    故：引擎在钩子路径上只许向 stdout 写**单个 JSON**；一切诊断写入本日志。
+    """
+    try:
+        lp = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "var", "logs", "diegin_audit.log"))
+        if not os.path.isdir(os.path.dirname(lp)):
+            return
+        try:
+            from _audit_rotate import rotate_audit_log
+            rotate_audit_log(lp)
+        except Exception:
+            pass
+        line = (datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] + " "
+                + _diag_round_tag() + str(msg) + "\n")
+        with io.open(lp, "a", encoding="utf-8") as fh:
+            fh.write(line)
+    except Exception:
+        pass
 
 
 def check_emergency_deep_review(decision, state_file=None, round_span=3, min_blocks=2):
@@ -24,12 +96,23 @@ def check_emergency_deep_review(decision, state_file=None, round_span=3, min_blo
         if state_file is None:
             state_file = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
                                       "var", "state", "emergency_track.json")
-        et = {"round": 0, "recent_blocks": []}
+        # [v1.3.1 S3-03] 应急计数器=legacy 自有序号：字段改名 round_legacy_emergency。
+        #   该值只在本函数内自比（round_span 窗），不得作为 round_id 或参与跨模块比较。
+        et = {"recent_blocks": []}
         if os.path.exists(state_file):
             with open(state_file, "r", encoding="utf-8") as f:
                 et = json.load(f)
-        et["round"] = int(et.get("round", 0) or 0) + 1
-        cur = et["round"]
+        _lk = "round_legacy_emergency"
+        _prev = et.get(_lk)
+        if _prev is None:
+            _prev = et.get("round", 0)
+        try:
+            cur = int(_prev or 0) + 1
+        except Exception:
+            cur = 1
+        et.pop("round", None)
+        et[_lk] = cur
+        et.setdefault("round_namespace", "legacy_emergency")
         if str(decision) in ("block", "iron_wall_block"):
             et.setdefault("recent_blocks", []).append(cur)
         et["recent_blocks"] = [r for r in et.get("recent_blocks", []) if cur - r < round_span]
@@ -42,6 +125,58 @@ def check_emergency_deep_review(decision, state_file=None, round_span=3, min_blo
 
 
 EMERGENCY_REVIEW_FLAG = "⚠️ 守三应急复盘触发：连续3轮内≥2次阻断，建议立即执行深度复盘(deep_review)"
+
+# [ACC-OPS-127 2026-10-14] 守三/攻七 cycle 的到期窗与轮次读数（**唯一实现点**）。
+#   病根：原实现只有**裸日历小时**（衰减 `age_hours > 72` / 归档 `> 24`），且 config 里**没有任何
+#   对应键** ⇒ 既无轮次口径、也无声明（与「零定时器」声明冲突；ACC-OPS-122/125 同族）。
+#   现口径 = 仅轮次：轮次不可判时保守保留，不读取自然时间。
+_CYCLE_WINDOWS_FALLBACK = (0, 0, 0, 0)
+
+
+def _cycle_windows():
+    """返回 (衰减轮次, 0, 归档轮次, 0)；小时位仅为兼容旧调用。"""
+    try:
+        import os as _os, tomllib as _tl
+        _p = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), '..', 'config', 'config.toml')
+        with open(_p, 'r', encoding='utf-8-sig') as _f:
+            _m = (_tl.loads(_f.read()).get('maintenance') or {})
+        _rr = (_m.get('rounds') or {})
+        return (int(_rr.get('cycle_decay_rounds', 0) or 0), 0,
+                int(_rr.get('cycle_archive_rounds', 0) or 0), 0)
+    except Exception:
+        return _CYCLE_WINDOWS_FALLBACK
+
+
+def _cycle_round_now():
+    """轮次读数（读不到 ⇒ 0 = 不可判，不得当成「已到期」）。"""
+    try:
+        from evo.holder import round_now as _rn
+    except Exception:
+        try:
+            from holder import round_now as _rn
+        except Exception:
+            return 0
+    try:
+        return int(_rn())
+    except Exception:
+        return 0
+
+
+def _cycle_hit(rnd, ref_round, max_rounds, age_hours, max_hours):
+    """单件是否超期：只使用轮次。"""
+    try:
+        from evo.round_ttl import ttl_expired as _te
+    except Exception:
+        try:
+            from round_ttl import ttl_expired as _te
+        except Exception:
+            _te = None
+    if _te is not None:
+        _h = _te(rnd, ref_round, max_rounds)
+        if _h is not None:
+            return bool(_h)
+    return False
+
 
 
 def snapshot_age_days(closed_at: str) -> int:
@@ -78,6 +213,101 @@ def emergency_review_notice(triggered, display_line=""):
     return (dl + " | " + EMERGENCY_REVIEW_FLAG).strip()
 
 
+
+
+def _round_now_safe():
+    """[ACC-OPS-122] 当前轮次；读不到 ⇒ `0` = **不可判**（调用方按日历退化，不按 0 判定）。"""
+    try:
+        try:
+            from evo.holder import round_now as _rn
+        except Exception:
+            from holder import round_now as _rn
+        return int(_rn() or 0)
+    except Exception:
+        return 0
+
+
+PARAM_ADJUST_WINDOW_DAYS = 30        # **滚动窗**（非自然月），与《运维手册》§七 同口径
+PARAM_ADJUST_MAX_PER_WINDOW = 3
+
+
+def param_adjustment_summary(data, now=None, days=PARAM_ADJUST_WINDOW_DAYS,
+                             limit=PARAM_ADJUST_MAX_PER_WINDOW):
+    """[ACC-OPS-122] 参数扰动**纯函数**（唯一裁决点）。《运维手册》§七：>3 次/月 ⇒ 触发扰动警告。
+    口径 = **近 `days` 天滚动窗**（非自然月）；`now` 可注入（判据定死）；返回键与旧实现逐字兼容。"""
+    import datetime as _dt
+    from datetime import timedelta as _td
+    rows = data if isinstance(data, list) else []
+    _now = now or _dt.datetime.now()
+    cutoff = (_now - _td(days=int(days))).isoformat()
+    count = 0
+    for d in rows:
+        try:
+            if str((d or {}).get("adjusted_at", "")) >= cutoff:
+                count += 1
+        except Exception:
+            continue
+    lim = int(limit)
+    note = ("参数调整频繁（%d次/%d天，上限%d），建议评估累积影响" % (count, int(days), lim)
+            if count > lim else "")
+    return {"warning": count > lim, "count": count, "window_days": int(days),
+            "max_per_month": lim, "note": note}
+
+
+
+def _audit_strike_lifetime_fold(error_type, folded, lifetime_after, start_round, ts, why):
+    """[v1.3.1 S8-09] lifetime_count **折叠留痕**（口径 = 每次窗口折叠时的 count 之和）。
+
+    病灶：W2（verify_fix 成功）折叠 lifetime 时**不写任何审计行** ⇒ 69→246 的 +177 在台账里
+    无迹可寻，被读成「lifetime 不可复现」。不是算错，是没留痕 —— 累积量必须有可对账的写入点。
+    """
+    try:
+        _base = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        _logs = os.path.join(_base, "var", "logs")
+        if not os.path.isdir(_logs):
+            os.makedirs(_logs, exist_ok=True)
+        _rec = {"round_id": start_round, "event_seq": None, "event_type": "lifetime_fold",
+                "source": "governor", "target": "var/state/strikes_db.json", "user_visible": True,
+                "severity": "info", "error_type": error_type, "folded_count": folded,
+                "lifetime_after": lifetime_after, "fold_reason": why,
+                "window_start_round": start_round, "ts": ts}
+        with io.open(os.path.join(_logs, "dgen_events.jsonl"), "a", encoding="utf-8") as _f:
+            _f.write(json.dumps(_rec, ensure_ascii=False) + "\n")
+        _up = os.path.join(_logs, "upgrade_audit_%s.jsonl" % start_round)
+        if os.path.exists(_up):
+            with io.open(_up, "a", encoding="utf-8") as _f:
+                _f.write(json.dumps({"round_id": start_round, "event_seq": None,
+                                     "action": "S8-09 lifetime fold", "error_type": error_type,
+                                     "folded_count": folded, "lifetime_after": lifetime_after,
+                                     "why": why, "ts": ts}, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _audit_strike_window_reset(error_type, prev_count, start_round, ts):
+    """[v1.3.1 S1-04] strike 计数窗口重置留痕（审计流 + 升级审计流），失败静默。"""
+    try:
+        _base = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        _logs = os.path.join(_base, "var", "logs")
+        if not os.path.isdir(_logs):
+            os.makedirs(_logs, exist_ok=True)
+        _rec = {"round_id": start_round, "event_seq": None, "event_type": "strike_window_reset",
+                "source": "governor", "target": "codex.type=audit_log", "user_visible": True,
+                "severity": "info", "error_type": error_type,
+                "window_reset_from_count": prev_count, "window_start_round": start_round, "ts": ts}
+        with io.open(os.path.join(_logs, "dgen_events.jsonl"), "a", encoding="utf-8") as _f:
+            _f.write(json.dumps(_rec, ensure_ascii=False) + "\n")
+        _up = os.path.join(_logs, "upgrade_audit_%s.jsonl" % start_round)
+        if os.path.exists(_up):
+            _u = {"round_id": start_round, "event_seq": None, "phase": "S1",
+                  "action": "S1-04 strike window reset", "file": "var/state/strikes_db.json",
+                  "before_hash": None, "after_hash": None,
+                  "verify": "error_type=%s prev_count=%s" % (error_type, prev_count),
+                  "note": "WINDOW_RESET", "ts": ts}
+            with io.open(_up, "a", encoding="utf-8") as _f:
+                _f.write(json.dumps(_u, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
 
 
 class BehaviorTracker:
@@ -235,10 +465,10 @@ class BehaviorTracker:
             self._counter_queue = {}
             self._counter_events = 0
             self._save_counter_sidecar({})
-            print("[TRACKER] C1 计数合并落盘: %d 条" % len(ids))
+            _diag("[TRACKER] C1 计数合并落盘: %d 条" % len(ids))
             return len(ids)
         except Exception as _e:
-            print("[TRACKER] flush_counter_deltas failed: %s" % _e)
+            _diag("[TRACKER] flush_counter_deltas failed: %s" % _e)
             return 0
 
     def record_ignore(self, rule_id: str) -> Dict:
@@ -426,19 +656,33 @@ class BehaviorTracker:
         import datetime as _dt
         now = _dt.datetime.now().isoformat()
         
+        # [ACC-OPS-123 2026-10-14] **空成因护栏**：`error_type` 为空 ⇒ **不得生成规则**。
+        #   病根（实测）：error_type 为空时 `trigger_map` 全部不匹配（`'x' in ""` 恒假）⇒ `clean_type=""`
+        #   ⇒ 生成 `trigger_condition == 'blocked_error_type == ""'` 的**空桶 catch-all**
+        #   （实测 id `shousan_review__20261014_142124`：`triggered_count=680`、`block_count>=2`，
+        #   tags / source_review 里带着**空串**）。其语义退化为「凡成因**不可判**的命令都拦」——
+        #   正是 ACC-OPS-118「桶 vs 成因」的**退化极值**：连桶名都没有的规则。
+        #   更坏的是它**自我强化**：命中越频繁 ⇒ 守三 cycle 越给它加权（实测 `[SHOUSAN_CYCLE] boost`
+        #   4.0->5.0, trigs=649）⇒ P4 平票时优先拦截 ⇒ **把对自己的修复也拦死**。
+        #   口径与全仓一致：**不可判 ⇒ 不判**（既不生成、也不静默丢弃，显式留痕跳过原因）。
+        if not str(error_type or "").strip():
+            _diag("  [SHOUSAN] 空成因 ⇒ 不生成规则（不可判即不判）")
+            return {"rule_id": "", "trigger": "", "action": "",
+                    "skipped": "empty_error_type"}
+
         # 止观门检查: 如果该error_type已被close，跳过守三复盘
         try:
             from closure import get_closure
             cl = get_closure()
             if cl.is_closed("self_error_" + error_type):
-                print(f"  [CLOSURE] 止观门: {error_type} 已封存，守三跳过")
+                _diag(f"  [CLOSURE] 止观门: {error_type} 已封存，守三跳过")
                 return {"rule_id": "", "trigger": "", "action": "", "skipped": "closed"}
         except Exception:
             pass
         
         # 守三-攻七时间隔离: 检查攻七是否正在运行
         if getattr(self.rule_engine, "_phase_lock_gongqi", False):
-            print("  [PHASE_LOCK] 攻七正在运行，守三跳过本轮")
+            _diag("  [PHASE_LOCK] 攻七正在运行，守三跳过本轮")
             return {"boosted": 0, "decayed": 0, "archived": 0, "skipped": "gongqi_running"}
         
         # 缓急律调度: 紧急事务跳过守三深度复盘
@@ -448,7 +692,7 @@ class BehaviorTracker:
             pace = pm.classify({"task_type": "maintenance", "cmd": "shousan_cycle"})
             ch = pace.get("channel", "")
             if ch in ("fast_path", "downtime"):
-                print(f"  [PACE] 缓急律: {ch} -> 守三跳过本轮")
+                _diag(f"  [PACE] 缓急律: {ch} -> 守三跳过本轮")
                 return {"boosted": 0, "decayed": 0, "archived": 0, "skipped": ch}
         except Exception:
             now = _dt.datetime.now().isoformat()
@@ -484,6 +728,37 @@ class BehaviorTracker:
         
         sev_map = {'internal': 'high', 'external': 'medium'}
         severity = cause.get('verdict', 'internal')
+        # [ACC-OPS-032 2026-09-20] 守三反重复再生：同一 trigger_condition 的自动规则只留一条。
+        #   病根：下面 rule_id 拼了时间戳 ⇒ 每次调用都是**唯一 id**，而 rule_engine.add_interception
+        #   只按 id 去重（不按 trigger），于是同一条 trigger 无限堆积 —— 实测 tool_error_Bash 一条
+        #   trigger 堆到 10 条、全库 19 条重复；重复规则既顶撞自检基线，也让规则库越读越大。
+        #   策略：命中既有的「同 trigger + auto_generated + 仍 active/staging」规则 ⇒ **原地复用不新增**，
+        #   仅在严重度升级时上修（不降级）；无同类才新增。复用事件写审计日志（非静默）。
+        try:
+            _existing = None
+            for _r in self.rule_engine.get_interceptions(active_only=False):
+                if _r.trigger_condition != trigger:
+                    continue
+                if 'auto_generated' not in (_r.tags or []):
+                    continue
+                if _r.lifecycle_status not in ('active', 'staging'):
+                    continue
+                _existing = _r
+                break
+            if _existing is not None:
+                _sev_new = sev_map.get(severity, 'high')
+                _rank = {'low': 1, 'medium': 2, 'high': 3, 'critical': 4}
+                _upg = ''
+                if _rank.get(_sev_new, 0) > _rank.get(_existing.severity or 'low', 0):
+                    self.rule_engine.update_interception(_existing.id, severity=_sev_new)
+                    _upg = ' severity->' + _sev_new
+                _diag(f'[SHOUSAN] 守三复盘: 命中既有同 trigger 规则 {_existing.id} '
+                      f'=> 原地复用不新增{_upg}')
+                return {'rule_id': _existing.id, 'trigger': trigger,
+                        'action': _existing.action, 'deduped': True}
+        except Exception as _e:
+            _diag(f'[SHOUSAN] 去重检查异常(降级为新增): {_e}')
+
         
         new_rule = InterceptionRule(
             id=rule_id,
@@ -500,7 +775,7 @@ class BehaviorTracker:
             created_at=now,
         )
         self.rule_engine.add_interception(new_rule, auto_save=True)
-        print(f'[SHOUSAN] 守三复盘: 已生成规则 {rule_id} 防止 {error_type}')
+        _diag(f'[SHOUSAN] 守三复盘: 已生成规则 {rule_id} 防止 {error_type}')
         return {'rule_id': rule_id, 'trigger': trigger, 'action': action}
 
     def notify_gongqi(self, error_type: str, detail: str, fix_rule_id: str = '', mode: str = 'prevention') -> dict:
@@ -516,14 +791,14 @@ class BehaviorTracker:
             from closure import get_closure
             cl = get_closure()
             if cl.is_closed("self_error_" + error_type):
-                print(f"  [CLOSURE] 止观门: {error_type} 已封存，攻七跳过")
+                _diag(f"  [CLOSURE] 止观门: {error_type} 已封存，攻七跳过")
                 return {"pattern_id": "", "pattern_name": "", "logic": "", "skipped": "closed"}
         except Exception:
             pass
         
         # 守三-攻七时间隔离: 检查攻七是否正在运行
         if getattr(self.rule_engine, "_phase_lock_gongqi", False):
-            print("  [PHASE_LOCK] 攻七正在运行，守三跳过本轮")
+            _diag("  [PHASE_LOCK] 攻七正在运行，守三跳过本轮")
             return {"boosted": 0, "decayed": 0, "archived": 0, "skipped": "gongqi_running"}
         
         # 缓急律调度: 紧急事务跳过守三深度复盘
@@ -533,7 +808,7 @@ class BehaviorTracker:
             pace = pm.classify({"task_type": "maintenance", "cmd": "shousan_cycle"})
             ch = pace.get("channel", "")
             if ch in ("fast_path", "downtime"):
-                print(f"  [PACE] 缓急律: {ch} -> 守三跳过本轮")
+                _diag(f"  [PACE] 缓急律: {ch} -> 守三跳过本轮")
                 return {"boosted": 0, "decayed": 0, "archived": 0, "skipped": ch}
         except Exception:
             now = _dt.datetime.now().isoformat()
@@ -571,7 +846,36 @@ class BehaviorTracker:
         # 错误类型在钩子中以 blocked_error_type（override 阻断上下文）出现，改用精确匹配。
         _clean_et = error_type.replace("self_error_", "").replace("silent_", "")
         _hook_trigger = 'blocked_error_type == "%s"' % _clean_et
-        
+
+        # [ACC-OPS-048 2026-09-24] 攻七去重（治「重复模式灌满通变门」·独立闸门 G3 发现）
+        #   病根：pattern_id 内含**秒级时间戳** ⇒ 同一错误类型每次复发都新建一条模式。
+        #   实测 2026-09-24：57 条 active 模式里 21 条为候选、其文本与 6 条既有 staging 完全同类
+        #   （如 `blocked_error_type == "command_failure" 执行命令前先dry-run或验证参数正确性` 重复 5 份）；
+        #   第四章语义门按「与既有 staging 相似度 ≥0.7」正确地把它们全部拦下
+        #   ⇒ 拦下率 99.5%、`created` 恒为空 ⇒ **通变门结构性空转**（G3 红灯命中）。
+        #   修法：与 notify_shousan 的去重同一口径——同 (trigger_condition, decision_logic) 视为同一模式，
+        #   只**强化既有模式**（adopt_count/confidence）并留痕 deduped，不再新增副本。
+        #   注意：不合并 `fix` 与 `verified_fix` 两种语义（decision_logic 不同），故二者仍各自独立。
+        try:
+            _norm = lambda _x: "".join((_x or "").split())
+            for _ex in self.rule_engine.get_patterns(active_only=False):
+                if _norm(getattr(_ex, "trigger_condition", "")) != _norm(_hook_trigger):
+                    continue
+                if _norm(getattr(_ex, "decision_logic", "")) != _norm(logic):
+                    continue
+                _adopt = int(getattr(_ex, "adopt_count", 0) or 0) + 1
+                _conf = min(5.0, float(getattr(_ex, "confidence", 0) or 0) + 0.1)
+                try:
+                    self.rule_engine.update_pattern(_ex.id, adopt_count=_adopt, confidence=_conf)
+                except Exception:
+                    pass
+                _diag(f'[GONGQI] 攻七去重: 复用既有模式 {_ex.id}（adopt={_adopt} conf={_conf:.2f}），不再新增副本')
+                return {'pattern_id': _ex.id, 'pattern_name': getattr(_ex, 'pattern_name', pname),
+                        'logic': logic, 'deduped': True}
+
+        except Exception as _e:
+            _diag(f'[GONGQI] 去重检查异常（放行新增）: {_e}')
+
         new_pattern = SuccessPattern(
             id=pattern_id,
             pattern_name=pname,
@@ -587,7 +891,7 @@ class BehaviorTracker:
             created_at=now,
         )
         self.rule_engine.add_pattern(new_pattern)
-        print(f'[GONGQI] 攻七强化: 已写入成功模式 {pattern_id} - {pname}')
+        _diag(f'[GONGQI] 攻七强化: 已写入成功模式 {pattern_id} - {pname}')
         return {'pattern_id': pattern_id, 'pattern_name': pname, 'logic': logic}
     @staticmethod
     def _normalize_type(t: str) -> str:
@@ -664,6 +968,7 @@ class BehaviorTracker:
             "strike_count": 3,
             "first_seen": self._load_strikes_db().get(error_type, {}).get("first_seen", now),
             "last_seen": now,
+            "last_seen_round": _round_now_safe(),
             "last_detail": str(detail)[:200],
             "permanent": True,
             "confidence": 0.0,
@@ -671,8 +976,11 @@ class BehaviorTracker:
         self._save_json_safe(self._fatal_errors_path(), fatal)
 
     def _escalate_human(self, error_type, detail, now):
-        """升级三步③：生成异常报告 + 触发人工介入通知（24 小时内无响应 → 静默锁止）"""
-        from datetime import timedelta
+        """升级三步③：生成异常报告 + 触发人工介入通知。
+
+        [W1-C 2026-10-04 全去时间化] 去掉 24h 时窗：awaiting_human 的**存在性**即待办，
+        人在下次交互时自然可见；不再由时钟单方面推进为静默锁止。
+        """
         esc = self._load_json_safe(self._human_escalation_path(), {})
         if not isinstance(esc, dict):
             esc = {}
@@ -680,46 +988,30 @@ class BehaviorTracker:
             "error_type": error_type,
             "status": "awaiting_human",
             "notified_at": now,
-            "deadline": (datetime.fromisoformat(now) + timedelta(hours=24)).isoformat(),
             "detail": str(detail)[:200],
             "escalation_report": ("一二不过三第3次升级：%s 阻断后仍出现第3次，已推翻原阻断方案、"
                                   "置信度归零、原型模式写入 dgen_fatal_errors。"
-                                  "请人工复核根因并在24小时内响应（确认或调整策略），否则系统进入静默锁止。") % error_type,
+                                  "请人工复核根因并在下次交互时确认或调整策略（不设时窗，常驻待办）。") % error_type,
         }
         self._save_json_safe(self._human_escalation_path(), esc)
 
     def check_human_escalation(self):
-        """升级三步③续：24 小时无人工响应 → 系统进入静默锁止状态"""
-        from datetime import timedelta
-        now = datetime.now()
+        """升级三步③续：存在性判据 —— awaiting_human 存在即待办（全去时间化 W1-C）。
+
+        [2026-10-04] 原实现「24 小时无响应 → 静默锁止」是**触发式时间**：无交互时由时钟
+        单方面把待办压成锁止。现改为：awaiting_human 的存在本身即待办状态，锁止只由
+        人工确认（human_confirm）或后续真实故障推进，不再由时钟推进。
+        """
         esc = self._load_json_safe(self._human_escalation_path(), {})
         lockdown = self._load_json_safe(self._silent_lockdown_path(), {})
         if not isinstance(esc, dict):
             esc = {}
         if not isinstance(lockdown, dict):
             lockdown = {}
-        changed = False
-        for et, e in list(esc.items()):
-            if e.get("status") != "awaiting_human":
-                continue
-            try:
-                deadline = datetime.fromisoformat(str(e.get("deadline", "")))
-            except Exception:
-                continue
-            if now > deadline:
-                e["status"] = "silent_locked"
-                e["locked_at"] = now.isoformat()
-                lockdown[et] = {
-                    "error_type": et,
-                    "status": "locked",
-                    "locked_at": now.isoformat(),
-                    "reason": "人工介入24小时内无响应，系统进入静默锁止（不再自动修复/生成规则/输出到攻七）",
-                }
-                changed = True
-        if changed:
-            self._save_json_safe(self._human_escalation_path(), esc)
-            self._save_json_safe(self._silent_lockdown_path(), lockdown)
-        return lockdown
+        return {
+            "awaiting": [et for et, e in esc.items() if e.get("status") == "awaiting_human"],
+            "locked": list(lockdown.keys()),
+        }
 
     def human_confirm(self, error_type, note=""):
         """升级三步③：人工介入确认 → 清除 escalation 等待态 + 解除静默锁止"""
@@ -740,7 +1032,40 @@ class BehaviorTracker:
         if error_type in lockdown:
             lockdown.pop(error_type, None)
             self._save_json_safe(self._silent_lockdown_path(), lockdown)
-        return {"confirmed": confirmed, "error_type": error_type, "confirmed_at": now}
+        try:
+            try:
+                from evo.runtime_state import clear_runtime_lock
+            except ImportError:
+                from runtime_state import clear_runtime_lock
+            clear_runtime_lock(
+                error_type=error_type,
+                actor="manual",
+                state_dir=os.path.dirname(self._strikes_db_path()),
+            )
+        except Exception as _clear_state_error:
+            _diag(
+                "[TRACKER] engine_state unlock failed: %s"
+                % str(_clear_state_error)[:160]
+            )
+        # [ACC-OPS-039 2026-09-20] 补齐"人工确认后恢复"闭环：升级时写入的 mode=audit 声明若不复位，
+        #   会长期残留（把"仍在 audit_only"这一假状态喂给下一个会话）。此处复位为 enforce。
+        _mode_reset = False
+        try:
+            _mode_file = os.path.join(os.path.dirname(self._strikes_db_path()), "dgen_enforcement_mode.json")
+            if os.path.exists(_mode_file):
+                _m = self._load_json_safe(_mode_file, {})
+                if isinstance(_m, dict) and str(_m.get("mode", "")) != "enforce":
+                    _m["previous_mode"] = str(_m.get("mode", ""))
+                    _m["mode"] = "enforce"
+                    _m["reason"] = "人工介入已确认，模式声明复位为 enforce"
+                    _m["reset_at"] = now
+                    _m["reset_by"] = "human_confirm"
+                    self._save_json_safe(_mode_file, _m)
+                    _mode_reset = True
+        except Exception:
+            pass
+        return {"confirmed": confirmed, "error_type": error_type, "confirmed_at": now,
+                "enforcement_reset": _mode_reset}
 
     def get_escalation_status(self):
         """查询人工介入/锁止状态（供 pre_check 输出给 AI 可见）"""
@@ -761,9 +1086,12 @@ class BehaviorTracker:
         }
 
     def check_silent_lockdown_recovery(self, probe_ok=None):
-        """运维手册 2.12 P1熔断恢复诊断：锁止后每6小时执行一次只读环境健康检查；
-        连续2次诊断通过 → 自动解除锁止并通知用户；连续3次无变化 → 提升告警级别。"""
-        from datetime import timedelta
+        """运维手册 2.12 P1熔断恢复诊断：锁止后每次拉起时执行只读环境健康检查（不设时窗）；
+        连续 2 次诊断通过 → 自动解除锁止并通知用户；连续 3 次无变化 → 提升告警级别。
+
+        [W1-C 2026-10-04 全去时间化] 原「每 6 小时一次」的时窗是**触发式时间**；现改为纯次数，
+        节奏由调用频率（钩子/手动）决定。真正解锁条件仍是「连续 2 次诊断通过」，与时间无关。
+        """
         now = datetime.now()
         lockdown = self._load_json_safe(self._silent_lockdown_path(), {})
         if not isinstance(lockdown, dict) or not lockdown:
@@ -773,13 +1101,7 @@ class BehaviorTracker:
         if not isinstance(rec, dict):
             rec = {"passes": {}, "runs": {}, "last_probe": ""}
         out = {"locked": len(lockdown), "action": "still_locked", "passes": {}}
-        for et, v in list(lockdown.items()):
-            try:
-                locked_at = datetime.fromisoformat(str(v.get("locked_at", "")))
-            except Exception:
-                continue
-            if now < locked_at + timedelta(hours=6):
-                continue
+        for et in list(lockdown.keys()):
             ok = probe_ok if probe_ok is not None else self._env_probe_ok()
             runs = int(rec.setdefault("runs", {}).get(et, 0) or 0) + 1
             rec["runs"][et] = runs
@@ -869,33 +1191,65 @@ class BehaviorTracker:
             db[error_type] = {'count': 0, 'first_seen': now, 'last_seen': now,
                               'last_detail': detail,
                               'severity': task_context.get('severity', 'high'),
-                              'details': []}
+                              'details': [], 'last_seen_round': _round_now_safe()}
         key = 'self_error_' + error_type
         entry = db[error_type]
-        # 休眠—唤醒哨兵：已验证修复的错误再次出现 → 唤醒为 active（复发=新证据，教训重新可见）
-        if entry.get("status") == "dormant":
+        # 休眠—唤醒哨兵：已验证修复的错误再次出现 → 唤醒为 active（复发=新证据，教训重新可见）。
+        # high 级错误验证成功后停在 pending_dormant 等人工确认；该类复发同样必须开新窗口，
+        # 否则旧 sig_count=3 会残留，把一次新故障误判成旧窗口的第三次升级。
+        if entry.get("status") in ("dormant", "pending_dormant"):
             entry["status"] = "active"
             entry["wake_at"] = now
             entry["wake_reason"] = "recidivism"
             entry["fix_status"] = "pending_reverify"
             # P1a（2026-08-25）：修复验证后复发 = 新一轮第1次（以修复为准，不以累计次数为准）。
             # 历史累计保留在 lifetime_count 供复盘/审计，当前 count 重置为 1 重新进入一二不过三链。
-            entry["lifetime_count"] = int(entry.get("lifetime_count", 0) or 0) + int(entry.get("count", 0) or 0)
+            _prev_count = int(entry.get("count", 0) or 0)
+            entry["lifetime_count"] = int(entry.get("lifetime_count", 0) or 0) + _prev_count
             # count 置 0：本次复发调用将计为新第 1 次（修复验证后复发 = 新一轮起点）
             entry["count"] = 0
+            # [v1.3.1 S1-04] 窗口重置必须留痕且更新 window_start_round —— 治 S-11「18→4 无解释」
+            entry["window_start_round"] = _round_now_safe()
+            entry["window_reset_at"] = now
+            entry["window_reset_from_count"] = _prev_count
+            _audit_strike_window_reset(error_type, _prev_count, entry["window_start_round"], now)
+            _audit_strike_lifetime_fold(error_type, _prev_count, entry["lifetime_count"],
+                                        entry["window_start_round"], now, "recidivism_wake")
+            entry["lifetime_folded_round"] = None   # [v1.3.1 S8-09] 新窗口：尚未折叠
             entry["first_seen"] = now
             entry["details"] = []
-        # 一二不过三·封顶：超过3次不再继续累加（1改→2验→3升级，之后停止）
-        if entry['count'] >= 3:
-            # 已达到封顶，不再累加，但更新上次时间
-            entry['last_seen'] = now
-            entry['last_detail'] = detail
-            self._save_strikes_db(db)
-            return {"action":"capped_at_3","rule_id":key,"strike":entry['count'],
-                    "warning":"一二不过三封顶: "+error_type+" 已达3次上限，不再计数"}
-        entry['count'] += 1
+            # 成因签名也属于窗口状态；只清零桶计数会让新的第一次复发继续命中
+            # 旧窗口的 sig_count 上限（实测返回 capped_at_3）。
+            entry["sig"] = None
+            entry["sig_count"] = 0
+        # [ACC-OPS-118 2026-10-14] 一二不过三·**桶 vs 成因**分立：升级链的刻度 = 「**同因**连续次数」，
+        #   不是「同桶累计」。桶累计 `count` 照常只增（审计口径不变，另有 `bucket_count` 便于对账）。
+        entry['count'] = int(entry.get('count', 0) or 0) + 1
+        entry['bucket_count'] = entry['count']
         entry['last_seen'] = now
+        entry['last_seen_round'] = _round_now_safe()
         entry['last_detail'] = detail
+        _sig = cause_signature(error_type, detail)
+        if _sig is None:
+            # C3 边界：成因**不可判**（缺命令原文／缺证据）⇒ 独立计数（既不升级、也不静默丢弃）
+            entry['sig_unresolvable'] = int(entry.get('sig_unresolvable', 0) or 0) + 1
+            self._save_strikes_db(db)
+            return {"action":"unresolvable_skip","rule_id":key,"strike":0,
+                    "warning":"一二不过三: "+error_type+" 成因不可判（缺可辨识证据）⇒ 独立计数，不升级、不丢弃"}
+        if _sig == entry.get('sig'):
+            _streak = int(entry.get('sig_count', 0) or 0) + 1
+        else:
+            if entry.get('sig') is not None:
+                entry['sig_switch'] = int(entry.get('sig_switch', 0) or 0) + 1
+            _streak = 1
+        entry['sig'] = _sig
+        entry['sig_count'] = _streak
+        # 一二不过三·封顶：**同因**连续超过3次不再继续累加（1改→2验→3升级，之后停止）
+        if _streak > 3:
+            entry['sig_count'] = 3
+            self._save_strikes_db(db)
+            return {"action":"capped_at_3","rule_id":key,"strike":3,
+                    "warning":"一二不过三封顶: "+error_type+" 同因已达3次上限，不再计数"}
         # 定稿第二章·失败三重判定证据：工具失败/用户不满/意图一致性<0.5（至少一重即触发）
         if intent_summary or result_text or user_negative is not None:
             try:
@@ -914,7 +1268,7 @@ class BehaviorTracker:
         if len(entry.get('details', [])) < 10:
             entry.setdefault('details', []).append({'ts': now, 'detail': detail[:60]})
         self._save_strikes_db(db)
-        sn = entry['count']
+        sn = _streak
 
         rule = self.rule_engine.get_interception_by_id(key) if hasattr(self, 'rule_engine') else None
 
@@ -955,18 +1309,33 @@ class BehaviorTracker:
         # ========== 第2次：阻断（先去伪存真·归因过滤）==========
         if sn == 2:
             cause = self._analyze_cause(error_type, detail)
-            is_internal = cause["verdict"] == "internal"
+            # [ACC-OPS-042 2026-09-22] 去伪存真·证据门槛：归因「不确定」(kw 为空) = 无证据，
+            #   不得升级为硬阻断。病根：_analyze_cause 对无法判定的情形**默认**返回
+            #   verdict="internal" + kw=None + reason「不确定，默认保守视为内生惯性」，
+            #   而原判据只看 verdict ⇒「不确定」被当作「内生惯性」的证据 ⇒ 写 dgen_overrides.json
+            #   全通道冻结（除 4 个修复通道关键词外一切工具被拦）。
+            #   实测：ACC-OPS-027/028/038/039 四次自锁，override 记录里 cause.kw 全为 null。
+            #   现做法：仅「有证据的内生」(kw 非空，含 EvidenceVault classified 与关键词命中)才阻断；
+            #   不确定 ⇒ 记录 + 警觉 + 守三复盘，不阻断（第3次仍照常升级人工）。
+            is_internal = (cause["verdict"] == "internal" and bool(cause.get("kw")))
             if not is_internal:
-                print("[TRACKER] external cause, skip block: " + error_type)
-                # ②外生变量：记录策略调整（不阻断，但调整应对策略供后续参考）
+                _diag("[TRACKER] no internal evidence, skip block: " + error_type)
+                # ②无证据／外生变量：记录策略调整（不阻断，但调整应对策略供后续参考）
                 try:
-                    self._record_external_adjustment(error_type, detail, cause)
+                    if cause.get("kw"):
+                        self._record_external_adjustment(error_type, detail, cause)
+                    else:
+                        # 归因不确定：不冒充「外生」，如实记为 uncertain，留痕待复盘
+                        self._record_external_adjustment(error_type, detail,
+                            {"verdict": "uncertain", "kw": None,
+                             "reason": "归因不确定（无证据）⇒ 不升级硬阻断，留痕待复盘（去伪存真·ACC-OPS-042）"})
                 except Exception:
                     pass
-                return {"action":"external_skip","rule_id":key,"strike":sn,
+                _skip_reason = ("判定为外生变量" if cause.get("kw") else "归因不确定（无证据）")
+                return {"action":"evidence_skip","rule_id":key,"strike":sn,
                         "cause":cause,
                         "adjustment":"已记录外生变量策略调整（dgen_external_adjust.json）",
-                        "message":"一二不过三: "+error_type+" 第2次触发但判定为外生变量，不做阻断，已调整应对策略"}
+                        "message":"一二不过三: "+error_type+" 第2次触发但"+_skip_reason+"，不做阻断，已留痕并调整应对策略"}
             if rule:
                 rule.triggered_count = sn
                 rule.last_triggered = now
@@ -1037,7 +1406,9 @@ class BehaviorTracker:
         else:
             overrides.append(escalated_entry)
         self._save_overrides(overrides)
-        # v3.7 升级熔断：连续同类错误第3次 → 熔断状态 open（pre_tool 读到 escalated+circuit 强制阻断）
+        # v3.7 升级熔断：连续同类错误第3次 → 熔断状态 open。
+        # [ACC-OPS-039 2026-09-20] 诚实化：pre_tool 并不读本文件（实际阻断由 dgen_overrides.json 的
+        #   blocked_error_type+escalated 判定）。本文件只作声明性留痕，并以 enforced_by 显式指认执行方。
         try:
             _cb_path = os.path.join(os.path.dirname(self._strikes_db_path()), "dgen_circuit_breaker.json")
             _cb = {
@@ -1046,7 +1417,8 @@ class BehaviorTracker:
                 "circuit": "open",
                 "triggered_at": now,
                 "escalated": True,
-                "note": "一二不过三升级熔断：连续同类错误达到3次，强制 audit_only + 最高优先级阻断"
+                "note": "一二不过三升级熔断：连续同类错误达到3次（声明性留痕，本身不是闸门）",
+                "enforced_by": "dgen_overrides.json(blocked_error_type+escalated)"
             }
             with open(_cb_path, "w", encoding="utf-8") as _f:
                 json.dump(_cb, _f, ensure_ascii=False, indent=2)
@@ -1081,16 +1453,20 @@ class BehaviorTracker:
             # 2. 降级规则生命周期（阻断失败 → 降为 alerting，走其他策略）
             if rule:
                 self.rule_engine.update_interception(rule.id, lifecycle_status="alerting")
-            # 3. 写入模式切换文件（钩子据此切换执行策略）
+            # 3. 写入模式声明文件
+            # [ACC-OPS-039 2026-09-20] 诚实化：原注释称"钩子据此切换执行策略"，实测**无任何执行方**
+            #   （pre_tool 不读本文件；holder 仅将其作为模式标签展示）。故 mode=audit 是"声明"而非"生效"，
+            #   不得据此认为阻断已放宽。真正执行方仍是 dgen_overrides.json；human_confirm 会复位为 enforce。
             _base_dir = os.path.dirname(self._strikes_db_path())
             _mode_file = os.path.join(_base_dir, "dgen_enforcement_mode.json")
             _mode = {
                 "mode": "audit",
                 "previous_mode": "enforce",
                 "trigger": error_type,
-                "reason": f"一二不过三: {error_type} 第{sn}次触发，已升三错级，从enforce切换为audit",
+                "reason": f"一二不过三: {error_type} 第{sn}次触发，已升三错级（声明性记录·非闸门）",
                 "switched_at": now,
-                "available_modes": ["enforce", "audit", "bypass"]
+                "available_modes": ["enforce", "audit", "bypass"],
+                "enforced_by": "(none) 声明性记录——pre_tool 不读本文件；实际阻断见 dgen_overrides.json"
             }
             try:
                 os.makedirs(os.path.dirname(_mode_file), exist_ok=True)
@@ -1111,10 +1487,10 @@ class BehaviorTracker:
                     _f.write(_msg)
             except Exception:
                 pass
-            print("\n[DGEN] ⚠️ 一二不过三升级: " + error_type + " 第" + str(sn) + "次触发")
-            print("  原阻断方案已推翻，规则已降级为 alerting")
-            print("  执行模式切换: enforce → audit")
-            print("  系统升级建议: 检查 " + error_type + " 的根因并调整拦截策略\n")
+            _diag("\n[DGEN] ⚠️ 一二不过三升级: " + error_type + " 第" + str(sn) + "次触发")
+            _diag("  原阻断方案已推翻，规则已降级为 alerting")
+            _diag("  执行模式切换: enforce → audit")
+            _diag("  系统升级建议: 检查 " + error_type + " 的根因并调整拦截策略\n")
         except Exception as _ee:
             pass
 
@@ -1133,6 +1509,22 @@ class BehaviorTracker:
             self._escalate_human(error_type, detail, now)
         except Exception:
             pass
+        # W09：第三犯必须落到 engine_state；自治模式只置
+        # conservative_running，非自治模式只置 silent_lockout。
+        try:
+            try:
+                from evo.runtime_state import apply_third_strike_lock
+            except ImportError:
+                from runtime_state import apply_third_strike_lock
+            apply_third_strike_lock(
+                error_type,
+                state_dir=os.path.dirname(self._strikes_db_path()),
+            )
+        except Exception as _lock_state_error:
+            _diag(
+                "[TRACKER] engine_state lock write failed: %s"
+                % str(_lock_state_error)[:160]
+            )
 
         # ③三错根因分析 + 修复 + 复检提醒（v3.4.1 增强；位于封顶之后，修复结果不被封顶覆盖）
         root_causes = []
@@ -1167,17 +1559,18 @@ class BehaviorTracker:
         return {"ok": True, "count": len(data)}
 
     def param_adjustment_warning(self, max_per_month=3, days=30):
-        """近 days 天内参数调整次数 > max_per_month → 参数扰动警告（自照报告标注）"""
-        from datetime import timedelta
+        """近 `days` 天内参数调整次数 > `max_per_month` ⇒ 参数扰动警告。
+
+        [ACC-OPS-122 2026-10-14] **文案纠偏（去伪存真）**：旧文案自称「（**自照报告标注**）」，但全仓
+        **没有任何调用点**把该读数写进自照镜报告 ⇒ 「有承诺、无判据」（与 ACC-OPS-116 同族）。该行在
+        《运维手册》§七 的口径是**人工月报**（责任人=运维 · 频率=每月 · 渠道=月报），唯一落点即
+        `python engine\\call_diegin.py dgen_param_status`。
+        另：`max_per_month` 是**历史名**，实现是**近 `days` 天滚动窗**（非自然月）；为兼容既有调用
+        与用例，保留该名与同名返回键，另以 `window_days` 显式标注口径。
+        判定逻辑抽到模块级纯函数 `param_adjustment_summary`（唯一裁决点，判据可直接验）。
+        """
         data = self._load_json_safe(self._param_adjust_path(), [])
-        if not isinstance(data, list):
-            return {"warning": False, "count": 0, "note": ""}
-        cutoff = (datetime.now() - timedelta(days=days)).isoformat()
-        recent = [d for d in data if str(d.get("adjusted_at", "")) >= cutoff]
-        count = len(recent)
-        note = "参数调整频繁（%d次/%d天，上限%d），建议评估累积影响" % (count, days, max_per_month) if count > max_per_month else ""
-        return {"warning": count > max_per_month, "count": count,
-                "window_days": days, "max_per_month": max_per_month, "note": note}
+        return param_adjustment_summary(data, days=days, limit=max_per_month)
 
     def record_user_feedback(self, rule_id: str, feedback: str, user_action: Optional[str] = None) -> Dict[str, Any]:
         """
@@ -1200,30 +1593,53 @@ class BehaviorTracker:
         
         # ── 分支一：用户明确表态 ──
         if feedback == "agree":
+            # [ACC-OPS-040 2026-09-21] 用户明确表态 = **人工入口**：复活归档件必须显式 + 留痕。
+            #   旧实现此处裸写 lifecycle_status="active" —— 正是"归档被静默复活"的真实入口之一。
+            _was_archived = getattr(rule, "lifecycle_status", "") == "archived"
             rule.confidence = min(5.0, rule.confidence + 0.5)
             rule.triggered_count += 1
+            if hasattr(rule, "adopt_count"):
+                rule.adopt_count = int(getattr(rule, "adopt_count", 0) or 0) + 1
+            if hasattr(rule, "last_used_round"):
+                try:
+                    from evo.round_ns import main_round
+                    rule.last_used_round = main_round()
+                except Exception:
+                    pass
             rule.last_triggered = datetime.now().isoformat()
             rule.lifecycle_status = "active"
-            self._save_rule(rule, rule_type,
-                confidence=rule.confidence,
-                triggered_count=rule.triggered_count,
-                last_triggered=rule.last_triggered,
-                lifecycle_status="active")
+            _kw = dict(confidence=rule.confidence,
+                       triggered_count=rule.triggered_count,
+                       last_triggered=rule.last_triggered,
+                       lifecycle_status="active")
+            if hasattr(rule, "adopt_count"):
+                _kw["adopt_count"] = rule.adopt_count
+            if hasattr(rule, "last_used_round"):
+                _kw["last_used_round"] = rule.last_used_round
+            if _was_archived:
+                _kw["_force_reopen"] = True
+            self._save_rule(rule, rule_type, **_kw)
             self.rule_engine.save_all()
-            return {"action": "confirmed", "rule_id": rule_id,
+            return {"action": "reopened_by_user" if _was_archived else "confirmed",
+                    "rule_id": rule_id,
                     "new_confidence": rule.confidence,
-                    "source": "用户明确表态", "signal": "agree"}
+                    "source": "用户明确表态", "signal": "agree",
+                    "reopened": _was_archived}
         
         if feedback == "veto":
             # 一次否决即生效
             old_conf = rule.confidence
             rule.confidence = rule.confidence * 0.7
             rule.override_count = getattr(rule, "override_count", 0) + 1  # 修复：SuccessPattern 无 override_count 字段
+            if hasattr(rule, "veto_count"):
+                rule.veto_count = int(getattr(rule, "veto_count", 0) or 0) + 1
             rule.last_triggered = datetime.now().isoformat()
-            self._save_rule(rule, rule_type,
-                confidence=rule.confidence,
-                override_count=rule.override_count,
-                last_triggered=rule.last_triggered)
+            _kw = dict(confidence=rule.confidence,
+                       override_count=rule.override_count,
+                       last_triggered=rule.last_triggered)
+            if hasattr(rule, "veto_count"):
+                _kw["veto_count"] = rule.veto_count
+            self._save_rule(rule, rule_type, **_kw)
             self.rule_engine.save_all()
             try:
                 from shousan_guard import record as _sguard_record
@@ -1241,11 +1657,23 @@ class BehaviorTracker:
         if user_action == "consistent":
             rule.confidence = min(5.0, rule.confidence + 0.3)
             rule.triggered_count += 1
+            if hasattr(rule, "verified_use_count"):
+                rule.verified_use_count = int(getattr(rule, "verified_use_count", 0) or 0) + 1
+            if hasattr(rule, "last_used_round"):
+                try:
+                    from evo.round_ns import main_round
+                    rule.last_used_round = main_round()
+                except Exception:
+                    pass
             rule.last_triggered = datetime.now().isoformat()
-            self._save_rule(rule, rule_type,
-                confidence=rule.confidence,
-                triggered_count=rule.triggered_count,
-                last_triggered=rule.last_triggered)
+            _kw = dict(confidence=rule.confidence,
+                       triggered_count=rule.triggered_count,
+                       last_triggered=rule.last_triggered)
+            if hasattr(rule, "verified_use_count"):
+                _kw["verified_use_count"] = rule.verified_use_count
+            if hasattr(rule, "last_used_round"):
+                _kw["last_used_round"] = rule.last_used_round
+            self._save_rule(rule, rule_type, **_kw)
             self.rule_engine.save_all()
             return {"action": "inferred_agree", "rule_id": rule_id,
                     "new_confidence": rule.confidence,
@@ -1255,11 +1683,15 @@ class BehaviorTracker:
             old_conf = rule.confidence
             rule.confidence = rule.confidence * 0.8
             rule.override_count += 1
+            if hasattr(rule, "regression_count"):
+                rule.regression_count = int(getattr(rule, "regression_count", 0) or 0) + 1
             rule.last_triggered = datetime.now().isoformat()
-            self._save_rule(rule, rule_type,
-                confidence=rule.confidence,
-                override_count=rule.override_count,
-                last_triggered=rule.last_triggered)
+            _kw = dict(confidence=rule.confidence,
+                       override_count=rule.override_count,
+                       last_triggered=rule.last_triggered)
+            if hasattr(rule, "regression_count"):
+                _kw["regression_count"] = rule.regression_count
+            self._save_rule(rule, rule_type, **_kw)
             self.rule_engine.save_all()
             try:
                 from shousan_guard import record as _sguard_record
@@ -1324,7 +1756,7 @@ class BehaviorTracker:
         
         # 守三-攻七时间隔离: 检查攻七是否正在运行
         if getattr(self.rule_engine, "_phase_lock_gongqi", False):
-            print("  [PHASE_LOCK] 攻七正在运行，守三跳过本轮")
+            _diag("  [PHASE_LOCK] 攻七正在运行，守三跳过本轮")
             return {"boosted": 0, "decayed": 0, "archived": 0, "skipped": "gongqi_running"}
         
         # 缓急律调度: 紧急事务跳过守三深度复盘
@@ -1334,7 +1766,7 @@ class BehaviorTracker:
             pace = pm.classify({"task_type": "maintenance", "cmd": "shousan_cycle"})
             ch = pace.get("channel", "")
             if ch in ("fast_path", "downtime"):
-                print(f"  [PACE] 缓急律: {ch} -> 守三跳过本轮")
+                _diag(f"  [PACE] 缓急律: {ch} -> 守三跳过本轮")
                 return {"boosted": 0, "decayed": 0, "archived": 0, "skipped": ch}
         except Exception:
             pass
@@ -1346,6 +1778,9 @@ class BehaviorTracker:
         decayed = 0
         archived = 0
         
+        # [ACC-OPS-127] 到期窗（轮次优先 → 日历退化）：衰减 / 归档
+        _cyc_w = _cycle_windows()
+        _cyc_rnd = _cycle_round_now()
         for r in shousan_rules:
             created = r.created_at
             if created:
@@ -1359,6 +1794,10 @@ class BehaviorTracker:
             
             triggered = getattr(r, 'triggered_count', 0) or 0
             ignored = getattr(r, 'ignored_count', 0) or 0
+            # [ACC-OPS-127] 轮次优先（不可判 ⇒ 退化到日历小时）
+            _cyc_ref_r = int(getattr(r, 'created_round', 0) or 0)
+            _cyc_decay_hit = _cycle_hit(_cyc_rnd, _cyc_ref_r, _cyc_w[0], age_hours, _cyc_w[1])
+            _cyc_archive_hit = _cycle_hit(_cyc_rnd, _cyc_ref_r, _cyc_w[2], age_hours, _cyc_w[3])
             
             if triggered > 0:
                 old_conf = getattr(r, 'confidence', 3.0) or 3.0
@@ -1367,8 +1806,8 @@ class BehaviorTracker:
                     confidence=new_conf,
                     lifecycle_status="active")
                 boosted += 1
-                print(f"  [SHOUSAN_CYCLE] boost: {r.id} (old={old_conf:.1f}->new={new_conf:.1f}, trigs={triggered})")
-            elif age_hours > 72 and triggered == 0:
+                _diag(f"  [SHOUSAN_CYCLE] boost: {r.id} (old={old_conf:.1f}->new={new_conf:.1f}, trigs={triggered})")
+            elif _cyc_decay_hit and triggered == 0:
                 old_conf = getattr(r, 'confidence', 3.0) or 3.0
                 new_conf = max(1.0, old_conf - 0.5)
                 if new_conf <= 1.5:
@@ -1376,17 +1815,17 @@ class BehaviorTracker:
                         lifecycle_status="archived",
                         confidence=new_conf)
                     archived += 1
-                    print(f"  [SHOUSAN_CYCLE] archive: {r.id} (never trig in {age_hours:.0f}h)")
+                    _diag(f"  [SHOUSAN_CYCLE] archive: {r.id} (never trig in {age_hours:.0f}h)")
                 else:
                     self.rule_engine.update_interception(r.id,
                         confidence=new_conf)
                     decayed += 1
-                    print(f"  [SHOUSAN_CYCLE] decay: {r.id} (old={old_conf:.1f}->new={new_conf:.1f})")
-            elif age_hours > 24 and triggered == 0 and ignored > 3:
+                    _diag(f"  [SHOUSAN_CYCLE] decay: {r.id} (old={old_conf:.1f}->new={new_conf:.1f})")
+            elif _cyc_archive_hit and triggered == 0 and ignored > 3:
                 self.rule_engine.update_interception(r.id,
                     lifecycle_status="archived")
                 archived += 1
-                print(f"  [SHOUSAN_CYCLE] archive: {r.id} (ignored={ignored}, no trig)")
+                _diag(f"  [SHOUSAN_CYCLE] archive: {r.id} (ignored={ignored}, no trig)")
         
         if boosted > 0 or decayed > 0 or archived > 0:
             self.rule_engine.save_all()
@@ -1410,11 +1849,14 @@ class BehaviorTracker:
                 pace = pm.classify({"task_type": "maintenance", "cmd": "gongqi_cycle"})
                 ch = pace.get("channel", "")
                 if ch in ("fast_path", "downtime"):
-                    print(f"  [PACE] 缓急律: {ch} -> 攻七跳过本轮")
+                    _diag(f"  [PACE] 缓急律: {ch} -> 攻七跳过本轮")
                     return {"solidified": 0, "decayed": 0, "archived": 0, "skipped": ch}
             except Exception:
                 pass
             
+            # [ACC-OPS-127] 到期窗（轮次优先 → 日历退化）
+            _gq_w = _cycle_windows()
+            _gq_rnd = _cycle_round_now()
             gongqi_patterns = [p for p in self.rule_engine.get_patterns(active_only=False)
                                   if "gongqi_" in p.id]
             
@@ -1434,6 +1876,9 @@ class BehaviorTracker:
                     age_hours = 0
                 
                 triggered = getattr(p, 'triggered_count', 0) or 0
+                # [ACC-OPS-127] 轮次优先（不可判 ⇒ 退化到日历小时）
+                _gq_ref_r = int(getattr(p, 'created_round', 0) or 0)
+                _gq_decay_hit = _cycle_hit(_gq_rnd, _gq_ref_r, _gq_w[0], age_hours, _gq_w[1])
                 
                 if triggered > 0:
                     old_conf = getattr(p, 'confidence', 3.0) or 3.0
@@ -1442,8 +1887,8 @@ class BehaviorTracker:
                         confidence=new_conf,
                         lifecycle_status="active")
                     solidified += 1
-                    print(f"  [GONGQI_CYCLE] solidify: {p.id} (old={old_conf:.1f}->new={new_conf:.1f}, trigs={triggered})")
-                elif age_hours > 72 and triggered == 0:
+                    _diag(f"  [GONGQI_CYCLE] solidify: {p.id} (old={old_conf:.1f}->new={new_conf:.1f}, trigs={triggered})")
+                elif _gq_decay_hit and triggered == 0:
                     old_conf = getattr(p, 'confidence', 3.0) or 3.0
                     new_conf = max(1.0, old_conf - 0.5)
                     if new_conf <= 1.5:
@@ -1451,12 +1896,12 @@ class BehaviorTracker:
                             lifecycle_status="archived",
                             confidence=new_conf)
                         archived += 1
-                        print(f"  [GONGQI_CYCLE] archive: {p.id} (never trig in {age_hours:.0f}h)")
+                        _diag(f"  [GONGQI_CYCLE] archive: {p.id} (never trig in {age_hours:.0f}h)")
                     else:
                         self.rule_engine.update_pattern(p.id,
                             confidence=new_conf)
                         decayed += 1
-                        print(f"  [GONGQI_CYCLE] decay: {p.id} (old={old_conf:.1f}->new={new_conf:.1f})")
+                        _diag(f"  [GONGQI_CYCLE] decay: {p.id} (old={old_conf:.1f}->new={new_conf:.1f})")
             
             if solidified > 0 or decayed > 0 or archived > 0:
                 self.rule_engine.save_all()
@@ -1553,6 +1998,39 @@ class BehaviorTracker:
             pass
         return plan
 
+    def _sync_escalation_ledger(self, error_type: str, reason: str) -> dict:
+        """[v1.3.1 S8-09] strikes_db ↔ dgen_human_escalation 台账**同源同步**（S5-01 判据 a 的耦合）。
+
+        背景：holder._active_modes_from_state 判据 a 把台账 status ∈ {awaiting_human, silent_locked}
+        视为「人工介入未了结」⇒ 挂 shousan_human_wait。verify_fix 只收敛 strikes_db、不碰台账
+        ⇒ 台账残留会把同一模式反复挂回（S7「复位后同一次调用内又被加回」的真因）。
+        口径：该错误类型在 strikes_db 中 fix_status=verified 且已 dormant/pending_dormant 时，
+        台账条目必须收敛为 resolved_by_verify_fix；**只动同一错误类型**，其它条目一律不碰。
+        读不到台账 ⇒ 不动（返回 no_ledger/no_entry，不制造新状态）。
+        """
+        import datetime as _dt
+        try:
+            p = self._human_escalation_path()
+            if not os.path.exists(p):
+                return {"ok": True, "action": "no_ledger"}
+            esc = self._load_json_safe(p, {}) or {}
+            e = esc.get(error_type)
+            if not isinstance(e, dict):
+                return {"ok": True, "action": "no_entry"}
+            if str(e.get("status") or "") in ("awaiting_human", "silent_locked"):
+                e["status"] = "resolved_by_verify_fix"
+                e["resolved_at"] = _dt.datetime.now().isoformat()
+                e["resolved_by"] = reason or "fix_verified"
+                e["resolution_evidence"] = "strikes_db.%s.fix_status=verified" % error_type
+                esc[error_type] = e
+                with io.open(p, "w", encoding="utf-8") as _f:
+                    _f.write(json.dumps(esc, ensure_ascii=False, indent=2))
+                return {"ok": True, "action": "converged", "error_type": error_type,
+                        "status": e["status"]}
+            return {"ok": True, "action": "already_converged", "status": e.get("status")}
+        except Exception as ex:
+            return {"ok": False, "error": str(ex)[:80]}
+
     def confirm_dormant(self, error_type: str, confirm: bool = True) -> dict:
         """P2 裁决律·人工确认：high 级错误修复后处于 pending_dormant，
         由人工裁决是否正式休眠（确认休眠 → dormant；驳回 → 保持 active 继续暴露）。"""
@@ -1583,6 +2061,9 @@ class BehaviorTracker:
         else:
             return {"action": "not_pending", "status": entry.get("status", "?")}
         self._save_strikes_db(db)
+        # [v1.3.1 S8-09] 人工确认休眠 ⇒ 台账同步收敛（否则判据 a 会把模式再次挂回）
+        if confirm:
+            self._sync_escalation_ledger(error_type, "dormant_confirmed")
         return {"action": "dormant_confirmed" if confirm else "dormant_rejected",
                 "error_type": error_type, "status": entry["status"]}
 
@@ -1613,8 +2094,25 @@ class BehaviorTracker:
             entry["dormant_at"] = now
             entry["wake_at"] = ""
             entry["wake_reason"] = ""
-            # P1a：修复成功时把当前 count 并入 lifetime_count（审计/复盘可看总犯次数）
-            entry["lifetime_count"] = int(entry.get("lifetime_count", 0) or 0) + int(entry.get("count", 0) or 0)
+            # [v1.3.1 S8-09] lifetime 折叠：口径统一（= 每次窗口折叠时的 count 之和）+ 幂等 + 留痕。
+            #   旧实现两个缺陷：① 折叠后**不归零 count** ⇒ 同一窗口可被再次折叠（重复累加）；
+            #   ② 折叠**不写审计行** ⇒ 69→246 的 +177 无迹可寻（不是算错，是没留痕）。
+            _win = entry.get("window_start_round")
+            _cnt = int(entry.get("count", 0) or 0)
+            if _win is not None and entry.get("lifetime_folded_round") == _win:
+                entry["lifetime_fold_skipped"] = "同一窗口已折叠（幂等保护，不再累加）"
+            else:
+                entry["lifetime_count"] = int(entry.get("lifetime_count", 0) or 0) + _cnt
+                entry["lifetime_folded_round"] = _win
+                entry["window_reset_from_count"] = _cnt
+                entry["window_reset_at"] = now
+                entry["window_start_round"] = _round_now_safe()
+                entry["count"] = 0        # 修复验证后复发 = 新窗口第 1 次（P1a 口径，避免重复累加）
+                _audit_strike_lifetime_fold(error_type, _cnt, entry["lifetime_count"],
+                                            entry["window_start_round"], now, "fix_verified")
+                _audit_strike_window_reset(error_type, _cnt, entry["window_start_round"], now)
+            _sync_res = self._sync_escalation_ledger(error_type, "fix_verified")
+            entry["escalation_sync"] = _sync_res.get("action")
         else:
             entry["status"] = "active"
         db[error_type] = entry
@@ -1625,6 +2123,17 @@ class BehaviorTracker:
         except Exception:
             pass
         if success:
+            # [ACC-OPS-040 2026-09-21] 改毕验通过 ⇒ 对应 self_error 规则回落 active。
+            #   否则 strike-2 置上的 blocking/critical 永久滞留（实测自检 blocking 由 1 虚增至 2），
+            #   修复已被证实却长期声明"仍在阻断"，属诚实化缺陷。
+            try:
+                _rk = "self_error_" + str(error_type)
+                _r = self.rule_engine.get_interception_by_id(_rk)
+                if _r is not None and getattr(_r, "lifecycle_status", "") in ("blocking", "critical", "alerting"):
+                    self.rule_engine.update_interception(_rk, lifecycle_status="active")
+                    self.rule_engine.save_all()
+            except Exception:
+                pass
             try:
                 self.notify_gongqi(error_type, detail, fix_rule_id="", mode="verified_fix")
             except Exception:

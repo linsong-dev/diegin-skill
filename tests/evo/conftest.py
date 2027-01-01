@@ -53,11 +53,9 @@ _TEST_MIN_RULES = {"interception_rules.json": 0, "success_patterns.json": 0}
 _LIVE_WRITE_ROOTS: list[Path] = []
 _LIVE_WRITE_VIOLATIONS: list[str] = []
 _LIVE_WRITE_AUDIT_INSTALLED = False
-_SOURCE_DIEGIN_ROOT = Path(__file__).resolve().parents[2]
-_SOURCE_SHALOU_ROOT = Path(
-    os.environ.get("SHALOU_SOURCE_ROOT")
-    or (_SOURCE_DIEGIN_ROOT.parent / "shalou")
-)
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_SOURCE_DIEGIN_ROOT = _REPO_ROOT
+_SOURCE_SHALOU_ROOT = _REPO_ROOT.parent / "shalou"
 
 
 def _coerce_audit_path(value) -> Path | None:
@@ -271,7 +269,7 @@ def isolated_runtime(tmp_path_factory):
     original_names = ("CODEX_HOME", "DGEN_HOME", "SHALOU_DB", "DGEN_ROOT")
     original_env = {name: os.environ.get(name) for name in original_names}
     runtime_codex_home = Path(
-        original_env["CODEX_HOME"] or (Path.home() / ".codex")
+        original_env["CODEX_HOME"] or Path.home() / ".codex"
     ).resolve()
     runtime_dgen_home = Path(
         original_env["DGEN_HOME"] or runtime_codex_home / "diegin"

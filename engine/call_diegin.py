@@ -46,10 +46,10 @@ from evo.main import (get_rules_for_task, arbitrate, full_review, record_behavio
 from evo.error_detector import ErrorDetector
 
 
-# 自述护栏（v1.3.4）：迭进当前架构=十章；早期版本不得冒充当前自述。
+# 自述护栏（v1.3.5）：迭进当前架构=十章；早期版本不得冒充当前自述。
 # 检索注入不得把旧版自述当作当前态，自述类查询一律以权威描述为准。
 DGEN_AUTHORITY_SELF_DESC = (
-    "[迭进·v1.3.4·十章] "
+    "[迭进·v1.3.5·十章] "
     "1攻七·行知律 / 2守三·省知律 / 3一二不过三·三错锁 / "
     "4举一反三·通变门 / 5去伪存真·真伪门 / 6预策·裁决律 / "
     "7持存·恒常门 / 8止观·完形律 / 9自照镜·方向之镜 / "
@@ -76,7 +76,7 @@ DGEN_SELF_QUERY_HINTS = (
     "八元",
     "九章",
     "十章",
-    "v1.3.4",
+    "v1.3.5",
     "架构",
     "原则",
     "dgen",

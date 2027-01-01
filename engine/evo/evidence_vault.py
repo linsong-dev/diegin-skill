@@ -30,6 +30,15 @@ class EvidenceVault:
         with open(self._log_path, "w", encoding="utf-8") as f:
             json.dump(self._trail[-500:], f, ensure_ascii=False, indent=2)
 
+    def _round_now(self) -> int:
+        """轮次单一真源（自照镜 round）。全去时间化 W1-D：判定只读轮次，不读时钟。"""
+        try:
+            _p = os.path.join(os.path.dirname(self._log_path), "self_mirror.json")
+            with open(_p, "r", encoding="utf-8-sig") as f:
+                return int((json.load(f) or {}).get("round", 0) or 0)
+        except Exception:
+            return 0
+
     def _is_valid_evidence(self, rule_id: str, verdict: str, reason: str, source: str) -> bool:
         """去伪存真·证据有效性门（v3.8.1）：
         拒绝无实质内容的 pass 记录（post_tool 钩子把工具名当 rule_id 写空壳 reason 的污染源）。
@@ -110,36 +119,28 @@ class EvidenceVault:
         """暂存区轮次计数（近似操作轮，用于 50 轮淘汰）"""
         try:
             _rp = os.path.join(os.path.dirname(self._log_path), "staging_round.json")
-            _r = 0
-            if os.path.exists(_rp):
-                with open(_rp, "r", encoding="utf-8") as f:
-                    _r = int(json.load(f).get("round", 0) or 0)
-            _r += 1
-            os.makedirs(os.path.dirname(_rp), exist_ok=True)
-            with open(_rp, "w", encoding="utf-8") as f:
-                json.dump({"round": _r}, f)
+            # [v1.3.1 S3-03] staging 计数器=legacy 自有序号：字段改名 round_legacy_staging，
+            #   不再冒充全局轮次；读写统一走 evo.round_ns（旧键 round 由该模块一次性迁走）。
+            try:
+                from evo.round_ns import read_legacy_round as _rlr, write_legacy_round as _wlr, NS_STAGING as _NS
+            except Exception:
+                from .round_ns import read_legacy_round as _rlr, write_legacy_round as _wlr, NS_STAGING as _NS
+            _r = _rlr(_rp, _NS) + 1
+            _wlr(_rp, _NS, _r)
             return _r
         except Exception:
             return 0
 
-    def staging_ttl_check(self, max_rounds: int = 50, max_days: int = 7) -> int:
-        """定稿第五章：暂存区 50轮/7天（先到者）超时自动淘汰"""
+    def staging_ttl_check(self, max_rounds: int = 50) -> int:
+        """定稿第五章：暂存区按轮次超时自动淘汰。"""
         now = datetime.datetime.now()
         _round = self._bump_round()
         expired = 0
         for e in self._trail:
             if e.get("verdict") != "pending" or e.get("expired"):
                 continue
-            _expired = False
-            try:
-                _created = datetime.datetime.fromisoformat(e.get("staging_created_at", e.get("ts", "")))
-                if (now - _created).total_seconds() > max_days * 86400:
-                    _expired = True
-            except Exception:
-                pass
             _sr = int(e.get("staging_round", 0) or 0)
-            if not _expired and _sr and (_round - _sr) >= max_rounds:
-                _expired = True
+            _expired = bool(_round > 0 and _sr > 0 and (_round - _sr) >= max_rounds)
             if _expired:
                 e["expired"] = True
                 e["expired_at"] = now.isoformat()
@@ -308,34 +309,19 @@ class EvidenceVault:
 
 
     def run_quarterly_falsification(self) -> dict:
-        """去伪存真·季度证伪: 扫描反例与失效场景
+        """去伪存真·周期证伪（全去时间化 W1-D：条数窗，非季度/天）: 扫描反例与失效场景
         若连续三次遭遇同一失效，则触发原则修订建议。
-        依据元原则: '每季度对所有元原则进行一次证伪测试'
+        依据元原则: '定期对所有元原则进行一次证伪测试'（现以证据轨尾 500 条为窗）
         """
         from collections import Counter
-        
-        now = datetime.datetime.now()
-        
-        # 按 quarter key 分组 (YYYY-Qn)
-        quarter_key = f"{now.year}-Q{(now.month - 1) // 3 + 1}"
-        
-        # 扫描最近一个季度的所有 fail/block 裁决
-        quarter_start = now - datetime.timedelta(days=90)
-        quarter_entries = [
-            e for e in self._trail
-            if e.get('verdict') in ('fail', 'block')
-            and e.get('ts', '')
-        ]
-        # 过滤本季度内的
-        recent_fails = []
-        for e in quarter_entries:
-            try:
-                ts = datetime.datetime.fromisoformat(e['ts'])
-                if ts >= quarter_start:
-                    recent_fails.append(e)
-            except Exception:
-                pass
-        
+
+        # [W1-D 2026-10-04 全去时间化] 条数窗 + 轮次区间标签：判定不读时钟
+        _rnd = self._round_now()
+        quarter_key = f"r{max(0, _rnd - 500)}-{_rnd}"
+
+        # 证据轨尾 500 条中的 fail/block（不读时钟）
+        recent_fails = [e for e in self._trail[-500:]
+                        if e.get('verdict') in ('fail', 'block')]
         # 统计失败模式
         patterns = Counter()
         rule_fails = Counter()

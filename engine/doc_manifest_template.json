@@ -1,0 +1,61 @@
+{
+  "schema": 1,
+  "root_policy": "DGEN_DOC_ROOT > DGEN_HOME 派生",
+  "updated_at": "0000-00-00",
+  "current": "v0.0.1",
+  "documents": {
+    "diegin": {
+      "name": "迭进开发真源",
+      "file": "迭进 · Diejin · 运行即进化 · 开发文档 v0.0.1.txt",
+      "version": "0.0.1",
+      "bytes": 1,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "updated_at": "0000-00-00",
+      "history": ["0.0.0", "0.0.1"],
+      "decl": "唯一开发真源",
+      "anchors": ["## 附录 A"]
+    },
+    "shalou": {
+      "name": "沙漏开发真源",
+      "file": "沙漏 · Shalou · 流动的记忆 · 开发文档 v0.0.1.txt",
+      "version": "0.0.1",
+      "bytes": 1,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "updated_at": "0000-00-00",
+      "history": ["0.0.0", "0.0.1"],
+      "decl": "真源引用",
+      "anchors": ["## 附录 A"]
+    },
+    "manual": {
+      "name": "统一运维手册",
+      "file": "迭进 · 沙漏统一运维手册 v0.0.1.txt",
+      "version": "0.0.1",
+      "bytes": 1,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "updated_at": "0000-00-00",
+      "history": ["0.0.0", "0.0.1"],
+      "decl": "真源引用",
+      "anchors": ["### 19. 工具清单"]
+    }
+  },
+  "lineage": [
+    {
+      "doc": "diegin",
+      "from": "0.0.0",
+      "to": "0.0.1",
+      "kind": "revise",
+      "approved_by": "user",
+      "date": "0000-00-00",
+      "reason": "<本次改动一句话；跳版改 kind=jump 并填 approved_by>"
+    }
+  ],
+  "active_roots": ["."],
+  "retired_roots": [
+    {
+      "root": "<旧真源根>",
+      "status": "retired",
+      "date": "0000-00-00",
+      "note": "<只移不删期限；不得再被任何校验器当作真源>"
+    }
+  ]
+}
