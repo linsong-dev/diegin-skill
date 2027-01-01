@@ -4203,7 +4203,7 @@ def test_designed_exit_search_family():
         return list(recorded)
 
     c1 = check("搜索族·rg 无匹配(exit=1) ⇒ 不判失败",
-               run('rg -n "xxx" E:\\项目') == [] and det._exempt_reason == "designed_exit")
+               run('rg -n "xxx" C:\\work') == [] and det._exempt_reason == "designed_exit")
     c2 = check("搜索族·grep / findstr 无匹配(exit=1) ⇒ 不判失败",
                run("grep -rn xxx .") == [] and run("findstr /s xxx *.py") == [])
     # [S5 前置补丁 F2] 只读豁免 + exit≠0 不再记 command_failure，改记 tool_error_<工具>。

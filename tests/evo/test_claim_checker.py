@@ -18,7 +18,7 @@ def _make_checker(memory_source=None):
 
 def test_extract_claims_paths_and_numbers():
     c = _make_checker()
-    claims = c._extract_claims("已完成规则更新，文件位于 E:\\项目\\rules.json，共 3 条规则")
+    claims = c._extract_claims("已完成规则更新，文件位于 C:\\work\\rules.json，共 3 条规则")
     joined = " | ".join(claims)
     assert any("rules.json" in cl for cl in claims)
     assert any("3" in cl or "条" in cl for cl in claims)
@@ -58,7 +58,7 @@ def test_verify_output_no_text():
 
 def test_verify_output_source_unavailable_without_memory():
     c = _make_checker()
-    r = c.verify_output("修改了 3 条规则，规则文件位于 E:\\项目\\rules.json")
+    r = c.verify_output("修改了 3 条规则，规则文件位于 C:\\work\\rules.json")
     assert r["total_claims"] >= 1
     assert r["verdict"] == "SOURCE_UNAVAILABLE"
     assert r["source_unavailable"] == r["total_claims"]
