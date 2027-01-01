@@ -1,4 +1,4 @@
-<p align="center">
+﻿<p align="center">
   <img src="assets/logo.svg" width="200" alt="DGEN">
 </p>
 
@@ -12,7 +12,7 @@
 <p align="center">
   <a href="README.md"><img src="https://img.shields.io/badge/%E4%B8%AD%E6%96%87-README-red" alt="中文 README"></a> | <a href="README.en.md"><img src="https://img.shields.io/badge/EN-README-blue" alt="English README"></a> |
   <a href="https://github.com/linsong-dev/diegin-skill/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License"></a>
-  <img src="https://img.shields.io/badge/version-3.10.45-brightgreen" alt="Version">
+  <img src="https://img.shields.io/badge/version-3.10.47-brightgreen" alt="Version">
   <img src="https://img.shields.io/badge/python-3.10%2B-orange" alt="Python">
   <img src="https://img.shields.io/badge/Codex-ready-purple" alt="Codex">
 </p>
@@ -61,7 +61,7 @@ User action → [Constancy Gate · Persistence] entry resume check (user confirm
 | engine/evo/dashboard.py | Health dashboard |
 | External shalou package | Installed in the venv; not bundled under diegin/engine |
 
-## The Nine Chapters (Four Laws · Three Gates · One Lock · One Mirror)
+## The Ten Chapters (Four Laws · Three Gates · One Lock · One Mirror · One Balance)
 
 | Ch. | Principle | Alias | Direction | Mechanism |
 |:-:|:----|:----|:---:|:-----|
@@ -74,6 +74,7 @@ User action → [Constancy Gate · Persistence] entry resume check (user confirm
 | 7 | Persistence 持存 | Constancy Gate | Continuity | Explore on start → record while doing → store on pause → resume on return |
 | 8 | Closure 止观 | Wan-xing Law | Sealing | Seal when done → let go of merits and faults → mind like a mirror |
 | 9 | Self-Mirror 自照镜 | Direction Mirror | Reflection | Look back → still the mind → see the path → advance with certainty |
+| 10 | Shixing 持行 | Ling Chapter | Balance | Observe sources → inspect action → lock failures → calibrate in stillness → moderate in reflection |
 
 > **Numbering is the cognitive order; runtime priority follows the Pre-strategy Law P0–P6, independent of numbering.**
 
@@ -90,7 +91,7 @@ User action → [Constancy Gate · Persistence] entry resume check (user confirm
 | P6 memory | Shalou (weight ±0.3 / ±0.1 per round; includes Self-Mirror courage signal) |
 
 > **Cognitive order is for learning and narrative; runtime control is decided by the Pre-strategy Law P0–P6. The two dimensions do not conflict.**
-> **Pacemaker was removed from the Nine Chapters; it remains as a downtime/cron rhythm tool (no longer at P3).**
+> **Pacemaker was removed from the Ten-Chapter system; it remains as a downtime/cron rhythm tool (no longer at P3).**
 
 ## Gong-qi Reinforcement
 

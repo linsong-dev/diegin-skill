@@ -1,13 +1,13 @@
-# engine/evo 权威边界（模块专属指令）
+﻿# engine/evo 权威边界（模块专属指令）
 
 > 作用域：`engine/evo/` 全部源码与规则资产。本文件就近约束核心进化引擎；根 AGENTS.md 仍是全域预检规则，两者不冲突，冲突时以根 AGENTS.md 的裁决律/去伪存真为准。
 
 ## 1. 规则库 / Shalou 一致性（不可破坏）
 
-- 规则与模式写入后必须保持**双库一致**：`engine/evo/rules/*.json` 与 Shalou 记忆库（264=264 基线）同步，禁止只写一边。
+- 规则与模式写入后必须保持**双库一致**：`engine/evo/rules/*.json` 与 Shalou 记忆库（以运行时 diegin_self_check 的 dual_store_consistent 为准）同步，禁止只写一边。
 - 全量同步（`_shalou_sync_all`）为**单向归档保护**：旧进程内存覆盖不得复活已归档单元；只允许新增/修改 active 与 staging。
 - 归档（archived）单元默认不再注入 pre_check 上下文；如需复活必须走 `_force_reopen` 人工入口（见 §3）。
-- 每次规则/模式变更后运行 `diegin_self_check.py`（13 项）确认 `dual_store_consistent` 与 `shalou_rule_units == json_rules`。
+- 每次规则/模式变更后运行 `diegin_self_check.py`（以当前自检清单为准）确认 `dual_store_consistent` 与 `shalou_rule_units == json_rules`。
 
 ## 2. 触发器表达式约束（安全求值器）
 
@@ -33,5 +33,5 @@
 
 ## 5. 变更流程
 
-- 修改 `engine/evo/` 任何文件后：`test_all.py`（23 项）→ `diegin_self_check.py`（13 项）→ 全绿后才算完成。
+- 修改 `engine/evo/` 任何文件后：`test_all.py`（以当前全量套件为准）→ `diegin_self_check.py`（以当前自检清单为准）→ 全绿后才算完成。
 - 运行版为权威，改动先落运行版，再经 `sync.ps1` 同步源码库，最后走 checkpush 审推。

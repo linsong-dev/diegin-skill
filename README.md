@@ -1,4 +1,4 @@
-<p align="center">
+﻿<p align="center">
   <img src="assets/logo.svg" width="200" alt="DGEN">
 </p>
 
@@ -12,7 +12,7 @@
 <p align="center">
   <a href="README.en.md"><img src="https://img.shields.io/badge/EN-README-blue" alt="English README"></a> | <a href="README.md"><img src="https://img.shields.io/badge/%E4%B8%AD%E6%96%87-README-red" alt="中文 README"></a> |
   <a href="https://github.com/linsong-dev/diegin-skill/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License"></a>
-  <img src="https://img.shields.io/badge/version-3.10.45-brightgreen" alt="Version">
+  <img src="https://img.shields.io/badge/version-3.10.47-brightgreen" alt="Version">
   <img src="https://img.shields.io/badge/python-3.10%2B-orange" alt="Python">
   <img src="https://img.shields.io/badge/Codex-ready-purple" alt="Codex">
 </p>
@@ -23,7 +23,7 @@
 
 - 迭进与 Shalou 是**两个独立插件/仓库**（`diegin-skill` / `shalou`）。
 - 迭进不内置 Shalou；运行时通过 venv 安装的 shalou 包调用（全机唯一代码副本）。
-- 组合运行 = 「迭进的完全体」：迭进九章 + Shalou 语义记忆 / 情绪调制 / 跨空间联想。
+- 组合运行 = 「迭进的完全体」：迭进十章（律令九章+持行·律令章）+ Shalou 语义记忆 / 情绪调制 / 跨空间联想。
 - 两插件可分别单独使用；版本联动由 checkpush 发布门禁保证。
 
 ---
@@ -69,9 +69,9 @@
 | engine/evo/self_mirror.py | 自照镜·方向之镜（勇气信号×0.6/P6 静默影响） |
 | engine/evo/dashboard.py | 健康度仪表盘 |
 | 外置 shalou 包 | 通过 venv 安装，不在 diegin/engine 内置 |
-| references/whitepaper.md | AI 自我进化系统白皮书 v1.0（律令九章方法论） |
+| references/whitepaper.md | 历史白皮书 v1.0；当前架构以 v1.3.4 十章规范为准 |
 
-## 律令九章（四律三门一锁一镜）
+## 十章（律令九章+持行 · 四律三门一锁一镜一衡）
 
 | 章 | 原则 | 别名 | 方向 | 机制 |
 |:-:|:----|:----|:---:|:-----|
@@ -84,6 +84,7 @@
 | 七 | 持存 | 恒常门 | 续接 | 启而探之 → 行而记之 → 断而存之 → 续而接之 |
 | 八 | 止观 | 完形律 | 封存 | 事毕则封 → 功过即舍 → 心如明镜 |
 | 九 | 自照镜 | 方向之镜 | 照见 | 回望所行 → 静照本心 → 拨云见路 → 辨繁识简 → 笃定前行 |
+| 十 | 持行 | 律令章 | 衡察 | 源则察之 → 行则检之 → 失则锁之 → 静则校之 → 省则衡之 |
 
 > **编号为认知顺序；执行优先级以预策律 P0-P6 为准，不受编号顺序影响。**
 
@@ -100,7 +101,7 @@
 | P6 语义记忆 | Shalou（调权±0.3/单轮±0.1，含自照镜勇气信号静默影响） |
 
 > **认知顺序用于学习与叙事；运行时主导权由预策律 P0-P6 决定。两个维度不同，互不冲突。**
-> **缓急律已从九章移除，降级为宕机时段/批处理的节奏工具（不入 P3）。**
+> **缓急律已从十章体系移除，降级为宕机时段/批处理的节奏工具（不入 P3）。**
 
 ## 攻七强化
 
@@ -183,7 +184,7 @@ diegin/
 ├── engine/           Python 引擎
 │   ├── call_diegin.py    CLI 入口
 │   ├── test_all.py       端到端测试套件
-│   └── evo/              律令九章引擎（含恒常门/自照镜）
+│   └── evo/              十章引擎（含恒常门/自照镜）
 ├── hooks/             PowerShell 钩子（全域常驻）
 ├── config/            路由配置
 ├── assets/            Logo 等资源
