@@ -101,13 +101,18 @@ class PaceMaker:
 
         is_downtime = self._check_downtime()
 
-        if is_downtime:
-            result = {
-                "channel": "downtime",
-                "action": "defer_or_minimal",
-                "reason": "当前处于宕机时段，仅处理紧急事务"
-            }
-        elif is_urgent:
+        # [DGEN 2026-11-28 全去时间化] 宕机时段只保留为观测/运维节奏提示，
+        # 不再参与任务分类或深度复盘跳过。此前仍以本地时钟把普通任务判为
+        # downtime/defer_or_minimal，并让下游跳过 P4/P6 与守三深度复盘，
+        # 与「自然时间不作为运行判据」冲突。
+        #   病根（取证：diegin_audit.log 全局 23 次 / 本会话 10 次 [PACE] channel=downtime
+        #   action=defer_or_minimal）：宕机判据排在 urgent/deep 之前 ⇒ 23:00-06:00 的**一切**
+        #   用户任务（含「整改 / 分析 / 设计」这类主体工作）一律被判 defer_or_minimal，
+        #   下游 should_skip_deep_review=True 且裁决律被缓急律短路为放行（跳过 P4/P6）
+        #   ⇒ 用户体感「迭进没起作用」。而该降级只写审计日志、对话内不可见。
+        #   现口径：紧急 → fast_path；深度/主体工作 → full_path；其余 → normal。
+        #   `downtime` 只作为结果中的时间提示字段，不改变 channel/action。
+        if is_urgent:
             result = {
                 "channel": "fast_path",
                 "action": "skip_deep_review",
@@ -126,6 +131,17 @@ class PaceMaker:
                 "reason": "常规任务，走标准流程"
             }
 
+        # 夜间提示状态显式随结果带出（仅观测）：不改变 channel/action。
+        result["downtime"] = bool(is_downtime)
+        result["downtime_window"] = "%s-%s" % (self.downtime_start, self.downtime_end)
+        result["time_hint_only"] = bool(is_downtime)
+        result["downgraded"] = (
+            [
+                "紧急任务走快速通道，跳过 P6 记忆权重与 P4 置信度裁决",
+                "紧急任务跳过守三深度复盘触发",
+            ] if result["channel"] == "fast_path" else []
+        )
+
         self._classify_log.append({
             "t": datetime.datetime.now().isoformat(),
             "task": task[:50] if task else "",
@@ -136,7 +152,7 @@ class PaceMaker:
 
     def should_skip_deep_review(self, ctx):
         c = self.classify(ctx)
-        return c["channel"] in ("fast_path", "downtime")
+        return c["channel"] == "fast_path"
 
     def _check_downtime(self):
         now = datetime.datetime.now()
@@ -151,31 +167,71 @@ class PaceMaker:
             in_downtime = start_m <= current <= end_m
         else:
             in_downtime = current >= start_m or current <= end_m
-        
-        # 止观门: 弛阶段自动触发认知封存扫描
-        if in_downtime:
-            try:
-                from closure import get_closure
-                cl = get_closure()
-                old_count = cl.cleanup_old(max_age_days=30)
-                if old_count > 0:
-                    print(f"  [CLOSURE] 止观门: 宕机清理了 {old_count} 条过期归档")
-                open_items = cl.get_open_items()
-                for item in open_items:
-                    opened = item.get("opened_at", "")
-                    if opened:
-                        try:
-                            opened_dt = datetime.datetime.fromisoformat(opened)
-                            age_days = (now - opened_dt).days
-                            if age_days > 7:
-                                cl.close(item["id"], "auto_closure: downtime cleanup", "auto_closed")
-                                print(f"  [CLOSURE] 止观门自动封存: {item['id']} (开放{age_days}天)")
-                        except:
-                            pass
-            except Exception:
-                pass
-        
         return in_downtime
+
+    def run_closure_maintenance(self):
+        """轮次维护：清理止观门过期归档并关闭超期开放项。
+
+        该动作属于 `downtime_maintenance` JOB，不是 `classify()` 的副作用。
+        触发由 `due_tasks.rounds_for("downtime_maintenance")` 决定；这里仅按
+        已存在的轮次戳判定，不读取本地时钟，也不因 23:00-06:00 自动运行。
+        """
+        try:
+            try:
+                from evo.closure import get_closure
+            except Exception:
+                from closure import get_closure
+            try:
+                from evo.holder import round_now as _rnow
+            except Exception:
+                from holder import round_now as _rnow
+            try:
+                from evo.round_ttl import ttl_expired as _ttl
+            except Exception:
+                from round_ttl import ttl_expired as _ttl
+
+            round_no = int(_rnow() or 0)
+            cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                    "..", "config", "config.toml")
+            import tomllib
+            with open(cfg_path, "r", encoding="utf-8-sig") as fh:
+                cfg = tomllib.loads(fh.read()).get("maintenance", {}) or {}
+            rr = cfg.get("rounds", {}) or {}
+            retention_rounds = int(rr.get("closure_retention_rounds", 0) or 0)
+            open_rounds = int(rr.get("closure_open_rounds", 0) or 0)
+            if round_no <= 0 or retention_rounds <= 0 or open_rounds <= 0:
+                return {"ok": False, "reason": "round_or_declaration_unavailable",
+                        "round": round_no}
+
+            cl = get_closure()
+            cleaned = cl.cleanup_old(
+                max_age_days=0,
+                max_rounds=retention_rounds,
+                round_no=round_no,
+                rounds_only=True,
+            )
+            auto_closed = 0
+            for item in cl.get_open_items():
+                opened_round = int(item.get("opened_round", 0) or 0)
+                if opened_round <= 0:
+                    continue
+                if _ttl(round_no, opened_round, open_rounds) is True:
+                    cl.close(
+                        item["id"],
+                        "auto_closure: round maintenance",
+                        "auto_closed",
+                        round_no=round_no,
+                        seal=True,
+                    )
+                    auto_closed += 1
+            if cleaned:
+                print(f"  [CLOSURE] 轮次维护清理了 {cleaned} 条过期归档")
+            if auto_closed:
+                print(f"  [CLOSURE] 轮次维护自动封存 {auto_closed} 项")
+            return {"ok": True, "round": round_no, "cleaned": cleaned,
+                    "auto_closed": auto_closed}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)[:200]}
 
     def _check_ds_peak(self):
         """判断当前是否处于 DS(DeepSeek) 高峰时段（北京时间窗口）。"""

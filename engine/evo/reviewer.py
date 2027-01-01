@@ -130,6 +130,7 @@ class Reviewer:
         tool = str(result.get("tool", result.get("tool_name", "")))[:40]
         desc = f"工具 {tool} 成功完成: {text.strip()[:80]}"
         signals.append(ReviewSignal(
+            description=desc,
             type="positive",
             linked_rules=[],
             attribution={"source": "post_review", "confidence": "low"}
@@ -332,8 +333,20 @@ class Reviewer:
         return []
 
     def _write_anomaly(self, signal: ReviewSignal):
-        """写入异常观察（由 AI 在对话中写入）"""
-        pass
+        """[ACC-OPS-079 2026-09-26] 突变实验舱**入舱判据**落地（原先 `pass` = 无执行方）。
+
+        判据：置信度 >4.8 且历史成功率 <30%（`evo/anomaly_vault.py`）。
+        读数缺失 ⇒ 不入舱并留痕（**「取不到」不是「不满足」**）。
+        未实现：探险信号按相似度 >0.8 注入 P4、守三 strike 挂起（见 §14.2 登记）。
+        """
+        try:
+            from evo import anomaly_vault as _av
+            return _av.enter(
+                str(getattr(signal, "description", "") or ""),
+                list(getattr(signal, "linked_rules", []) or []),
+                trail=None)
+        except Exception:
+            return None
 
 
 # ============================================================

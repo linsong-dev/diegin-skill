@@ -17,6 +17,15 @@ import hashlib
 import json
 import os
 import subprocess
+# [2026-09-15 ACC-OPS-019] 规则匹配要区分「提及」与「调用」：shell_lex 为单点实现，此处只调用。
+try:
+    from shell_lex import split_code_and_invocations as _shell_lex, comments_only as _shell_lex_comments
+except Exception:
+    def _shell_lex(_cmd):
+        return "", []
+
+    def _shell_lex_comments(_cmd):
+        return ""
 import sys
 import uuid
 from datetime import datetime
@@ -169,11 +178,16 @@ def dispatch(envelope: dict, py=None, engine_py=None) -> dict:
             tool = envelope.get("tool") or {}
             tool_input = tool.get("input") or {}
             command = tool_input.get("command") or tool_input.get("text") or ""
+            _cmd_code, _cmd_inv = _shell_lex(command)
+            _cmd_comments = _shell_lex_comments(command)
             ctx = {
                 "task_type": "pre_tool",
                 "tool_name": tool.get("name", "unknown"),
                 "command": command,
                 "text": command,
+                "cmd_code": _cmd_code,
+                "cmdlets_invoked": _cmd_inv,
+                "cmd_comments": _cmd_comments,
                 "hook_event_name": "PreToolUse",
                 "blocked_error_type": envelope.get("context", {}).get("blocked_error_type", ""),
                 "marker_missing": False,
@@ -243,10 +257,18 @@ def dispatch(envelope: dict, py=None, engine_py=None) -> dict:
                 r = json.loads(out)
             except json.JSONDecodeError:
                 r = {}
+            # [P0-1 2026-10-04 全去时间化·轮次口径归位] 会话开始推进一步轮次：
+            #   与 UserPromptSubmit(pre_reply) 共同构成唯二计轮事件；check(PreToolUse/Stop) 不再 tick。
+            try:
+                _tk = _run(py, engine_py, "mirror_tick", {}, timeout=20)
+                _tick = json.loads((_tk.stdout or "").strip() or "{}")
+            except Exception:
+                _tick = {}
             return build_response(event, decision=DECISION_ALLOW,
                                   reason="session_start health",
                                   platform=platform,
-                                  extra={"health": r, "engine_exit": p.returncode})
+                                  extra={"health": r, "engine_exit": p.returncode,
+                                         "round_tick": _tick})
 
         if event == "tool_post":
             # 契约层事件确认 + 健康信息；平台适配器继续负责 marker/feedback/record_success

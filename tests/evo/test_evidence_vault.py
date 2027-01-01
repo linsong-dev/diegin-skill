@@ -75,7 +75,7 @@ def test_accept_skip_audit():
     assert len(ev._trail) == 1
 
 def test_staging_ttl_expires():
-    """定稿第五章：暂存 7 天超时自动淘汰（50轮/7天先到者）"""
+    """暂存 TTL 只按轮次；墙钟年龄不参与判定。"""
     import datetime
     ev = _make_vault()
     ev._is_valid_evidence = lambda *a, **k: True
@@ -83,9 +83,14 @@ def test_staging_ttl_expires():
     ev._trail.append({"rule_id": "r1", "verdict": "pending", "ts": old,
                       "staging_created_at": old, "staging_round": 1,
                       "reset_count": 0, "expired": False})
-    n = ev.staging_ttl_check()
+    ev._trail.append({"rule_id": "r2", "verdict": "pending", "ts": old,
+                      "staging_created_at": old, "staging_round": 50,
+                      "reset_count": 0, "expired": False})
+    ev._bump_round = lambda: 51
+    n = ev.staging_ttl_check(max_rounds=50)
     assert n == 1
     assert ev._trail[0]["expired"] is True
+    assert ev._trail[1]["expired"] is False
 
 
 def test_staging_reset_once():

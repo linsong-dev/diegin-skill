@@ -509,22 +509,23 @@ def _get_vectorizer():
     return _VECTORIZER
 
 def _is_pseudo_generalization(candidate_text: str, existing_texts: List[str],
-                              threshold: float = 0.7) -> Optional[str]:
-    """定稿第四章：推导的跨场景候选规则之间须满足语义距离阈值（向量余弦相似度<0.7），
-    否则判定伪泛化（复制而非泛化），不进入 staging。返回与之过度相似的既有候选文本。"""
-    vz = _get_vectorizer()
-    if vz is None or not candidate_text.strip():
+                              threshold: float = None) -> Optional[str]:
+    """定稿第四章：推导的跨场景候选规则之间须满足语义距离阈值，否则判定伪泛化
+    （复制而非泛化），不进入 staging。返回与之过度相似的既有候选文本。
+
+    [S7-06] 命名与真源统一：本函数不再直连 `vz.calc_similarity`，改为委托唯一入口
+      `evo.similarity.is_pseudo_generalization()`（度量名 semantic_similarity，余弦，[0,1]）；
+      阈值改由阈值真源 `generalize.similarity_threshold` 提供（threshold=None 时读取）。
+      **方向未改**：仍为 similarity >= 阈值 ⇒ 伪泛化（原文方向歧义已登记听证）。
+      向量器仍走本模块的 `_get_vectorizer()`（保留注入缝：tests/evo/test_generalize_guard.py
+      与宿主替换均 monkeypatch 该函数；若删掉它，既有回归会断）。
+    """
+    try:
+        from evo import similarity as _sim
+        return _sim.is_pseudo_generalization(candidate_text, existing_texts, threshold,
+                                            vectorizer=_get_vectorizer())
+    except Exception:
         return None
-    for et in existing_texts:
-        if not et or not et.strip():
-            continue
-        try:
-            sim = vz.calc_similarity(candidate_text, et)
-            if sim >= threshold:
-                return et
-        except Exception:
-            continue
-    return None
 
 
 def generalize_cross_domain() -> list:
@@ -697,6 +698,24 @@ def generalize_from_patterns() -> list:
         )
         engine.add_interception(new_rule)
         created.append(rid)
+        try:
+            from rule_engine import _state_round as _ac_state_round
+            from abstract_chain import stage_abstract as _stage_abstract
+            _ac_round = int(_ac_state_round() or 0)
+            _ac_result = _stage_abstract(
+                base_rule_id=rid,
+                generalized_condition=cond,
+                generalized_action=new_rule.action,
+                confidence=conf,
+                created_round=_ac_round,
+                support_score=min(1.0, float(tc or 0) / 3.0),
+                semantic_similarity=0.0,
+                source_pattern_id=p.id,
+            )
+            if not _ac_result.get("ok"):
+                print("  [W03] abstract staging skipped: %s" % _ac_result)
+        except Exception as _ac_exc:
+            print("  [W03] abstract staging error: %s" % type(_ac_exc).__name__)
         engine.update_pattern(p.id, auto_promoted=True, promoted_from="generalize", promoted_at=dt.datetime.now().isoformat())
     if created:
         engine.save_all()
@@ -1332,7 +1351,8 @@ def arbitrate(interceptions: List[InterceptionRule],
 
 
         "conflict_set": [],
-        "shalou_memory_note": getattr(result, "reason", "") if shalou_hits and "P6记忆" in getattr(result, "reason", "") else ""
+        "shalou_memory_note": getattr(result, "reason", "") if shalou_hits and "P6记忆" in getattr(result, "reason", "") else "",
+        "decision_chain": list(getattr(result, "decision_chain", []) or display.get("decision_chain", []) or []),
 
 
     }
@@ -1615,10 +1635,6 @@ def auto_sandwich(positive: List[str], negative: List[str], task_type: str = "ge
                     _upd["trigger_condition"] = "tool_name == " + repr(p)
 
 
-                # v3.8 归档复活：空壳被补全为实质内容后，重新进入 staging 验证门
-                if getattr(existing, "lifecycle_status", "") == "archived":
-                    _upd["lifecycle_status"] = "staging"
-                    _upd.pop("archive_reason", None)
             engine.update_pattern(pat_id, **_upd)
 
 
@@ -1836,6 +1852,22 @@ def record_user_feedback(rule_id: str, feedback: str, user_action: str = None) -
 
 
     result = tracker.record_user_feedback(rule_id, feedback, user_action)
+
+    try:
+        if _get_engine().get_pattern_by_id(rule_id):
+            from evo.gongqi_telemetry import record_event
+            event = {
+                "agree": "explicit_adopt",
+                "veto": "explicit_veto",
+            }.get(feedback)
+            if feedback == "silent" and user_action == "consistent":
+                event = "verified_use"
+            elif feedback == "silent" and user_action == "inconsistent":
+                event = "regression"
+            if event:
+                record_event(event, [rule_id], source="record_user_feedback")
+    except Exception:
+        pass
 
 
     if _MEMPALACE_AVAILABLE and result.get("action") not in ("not_found",):
@@ -2091,19 +2123,22 @@ def health_check(verbose: bool = True) -> Dict[str, Any]:
 
 
 def maintenance_staging_ttl(engine):
-    """B1 防再生：staging 规则 14 天未验证 → 弃用 + 记边界（防 HOLD 僵尸 staging 堆积）"""
-    from datetime import datetime as _dt
+    """B1 防再生：staging 规则超过声明的轮次窗未验证 → 弃用并记边界。"""
     _cfg_path = os.path.join(os.path.dirname(__file__), '..', 'config', 'config.toml')
-    _max_age = 14
+    _max_rounds = 0
     try:
         if os.path.isfile(_cfg_path):
             import tomllib
             with open(_cfg_path, 'r', encoding='utf-8-sig') as _f:
                 _cfg = tomllib.loads(_f.read())
-            _max_age = int(_cfg.get('maintenance', {}).get('staging_max_age_days', 14) or 14)
+            _max_rounds = int((_cfg.get('maintenance', {}).get('rounds', {}) or {}).get('staging_max_rounds', 0) or 0)
     except Exception:
-        _max_age = 14
-    _now = _dt.now()
+        _max_rounds = 0
+    try:
+        from evo.holder import round_now as _rnow_st
+        _rnd_st = _rnow_st()
+    except Exception:
+        _rnd_st = 0
     _dep = 0
     for rule in engine.get_interceptions(active_only=False):
         if rule.lifecycle_status != 'staging':
@@ -2111,38 +2146,51 @@ def maintenance_staging_ttl(engine):
         # 已有 TTL 边界记录则跳过（幂等）
         if any('staging_ttl' in str(b) for b in (getattr(rule, 'boundary_conditions', None) or [])):
             continue
-        if not rule.created_at:
+        _cr_st = int(getattr(rule, 'created_round', 0) or 0)
+        if _max_rounds <= 0 or _cr_st <= 0 or _rnd_st <= 0:
             continue
-        try:
-            _base = _dt.fromisoformat(rule.created_at)
-        except Exception:
-            continue
-        _age = (_now - _base).days
-        if _age >= _max_age:
+        if (_rnd_st - _cr_st) >= _max_rounds:
             _bc = list(getattr(rule, 'boundary_conditions', None) or [])
-            _bc.append('staging_ttl: %d天未验证淘汰 @ %s' % (_age, _now.isoformat()))
+            _bc.append('staging_ttl: %d rounds unverified @ r%d' % (_rnd_st - _cr_st, _rnd_st))
             engine.update_interception(rule.id, lifecycle_status='deprecating', boundary_conditions=_bc)
-            print('  [STAGING-TTL] 弃用未验证 staging: %s (创建%d天 >= %d天)' % (rule.id, _age, _max_age))
+            print('  [STAGING-TTL] deprecate staging %s (%d rounds >= %d)' % (rule.id, _rnd_st - _cr_st, _max_rounds))
             _dep += 1
     if _dep > 0:
         print('  [STAGING-TTL] %d 条 staging 因超期未验证被弃用（边界已记录）' % _dep)
+    try:
+        from abstract_chain import expire_stale_abstract as _expire_abstract
+        _ac_expired = _expire_abstract(_rnd_st, dry_run=False)
+        _dep += int(_ac_expired.get("count") or 0)
+        if _ac_expired.get("count"):
+            print(
+                "  [ABSTRACT-TTL] %d 条 abstract staging 超期未验证 → abandoned"
+                % _ac_expired["count"]
+            )
+    except Exception as _ac_ttl_exc:
+        print(
+            "  [ABSTRACT-TTL] skipped: %s"
+            % type(_ac_ttl_exc).__name__
+        )
     return _dep
 
 
 def maintenance_failure_ttl(engine):
-    """A2 守三·失败模式 TTL：self_error 规则 30 天未复现 → 阶梯降级（blocking/critical→alerting，alerting→deprecating）"""
-    from datetime import datetime as _dt
+    """A2 守三·失败模式 TTL：超过声明的轮次窗未复现 → 阶梯降级。"""
     _cfg_path = os.path.join(os.path.dirname(__file__), '..', 'config', 'config.toml')
-    _ttl = 30
+    _ttl_rounds = 0
     try:
         if os.path.isfile(_cfg_path):
             import tomllib
             with open(_cfg_path, 'r', encoding='utf-8-sig') as _f:
                 _cfg = tomllib.loads(_f.read())
-            _ttl = int(_cfg.get('maintenance', {}).get('failure_ttl_days', 30) or 30)
+            _ttl_rounds = int((_cfg.get('maintenance', {}).get('rounds', {}) or {}).get('failure_ttl_rounds', 0) or 0)
     except Exception:
-        _ttl = 30
-    _now = _dt.now()
+        _ttl_rounds = 0
+    try:
+        from evo.holder import round_now as _rnow_ft
+        _rnd_ft = _rnow_ft()
+    except Exception:
+        _rnd_ft = 0
     _down = 0
     for rule in engine.get_interceptions(active_only=False):
         if rule.lifecycle_status not in ('blocking', 'critical', 'alerting'):
@@ -2153,66 +2201,103 @@ def maintenance_failure_ttl(engine):
             continue
         if any('failure_ttl' in str(b) for b in (getattr(rule, 'boundary_conditions', None) or [])):
             continue
-        _ref = rule.last_triggered or rule.created_at
-        if not _ref:
+        _ref_round = int(getattr(rule, 'last_triggered_round', 0) or 0) or int(getattr(rule, 'created_round', 0) or 0)
+        if _ttl_rounds <= 0 or _ref_round <= 0 or _rnd_ft <= 0:
             continue
-        try:
-            _base = _dt.fromisoformat(_ref)
-            if _base.tzinfo is not None:
-                _base = _base.replace(tzinfo=None)
-        except Exception:
-            continue
-        _age = (_now - _base).days
-        if _age < _ttl:
-            continue
-        _bc = list(getattr(rule, 'boundary_conditions', None) or [])
-        _bc.append('failure_ttl: %d天未复现降级 @ %s' % (_age, _now.isoformat()))
-        _old_lc = rule.lifecycle_status
-        _target = 'deprecating' if _old_lc == 'alerting' else 'alerting'
-        engine.update_interception(rule.id, lifecycle_status=_target, boundary_conditions=_bc)
-        print(f"  [FAILURE-TTL] {rule.id}: {_old_lc}→{_target} ({_age}天未复现)")
-        _down += 1
+        if (_rnd_ft - _ref_round) >= _ttl_rounds:
+            _bc_ft = list(getattr(rule, 'boundary_conditions', None) or [])
+            _bc_ft.append('failure_ttl: %d rounds no-recur @ r%d' % (_rnd_ft - _ref_round, _rnd_ft))
+            _old_lc_ft = rule.lifecycle_status
+            _target_ft = 'deprecating' if _old_lc_ft == 'alerting' else 'alerting'
+            engine.update_interception(rule.id, lifecycle_status=_target_ft, boundary_conditions=_bc_ft)
+            print('  [FAILURE-TTL] %s: %s->%s (%d rounds)' % (rule.id, _old_lc_ft, _target_ft, _rnd_ft - _ref_round))
+            _down += 1
     if _down > 0:
-        print(f"  [FAILURE-TTL] {_down} 条失败模式规则因 {_ttl} 天未复现降级")
+        print(f"  [FAILURE-TTL] {_down} 条失败模式规则达到轮次 TTL 后降级")
     return _down
 
 
 def maintenance_archived_purge(engine):
-    """P3-10 archived 清理策略：超期(默认90天)且零触发的 archived 规则物理删除（Shalou 语义记忆保留）"""
-    from datetime import datetime as _dt
+    """P3-10 archived 清理：只按轮次窗或条数窗删除零触发归档件。"""
     _cfg_path = os.path.join(os.path.dirname(__file__), '..', 'config', 'config.toml')
-    _retention = 90
+    _retention_count = 0
+    _retention_rounds = 0
     try:
         if os.path.isfile(_cfg_path):
             import tomllib
             with open(_cfg_path, 'r', encoding='utf-8-sig') as _f:
                 _cfg = tomllib.loads(_f.read())
-            _retention = int(_cfg.get('maintenance', {}).get('archived_retention_days', 90) or 90)
+            _mnt = _cfg.get('maintenance', {}) or {}
+            _retention_count = int(_mnt.get('archived_retention_count', 0) or 0)
+            _retention_rounds = int((_mnt.get('rounds', {}) or {}).get(
+                'archived_retention_rounds', 0) or 0)
     except Exception:
-        _retention = 90
-    _now = _dt.now()
+        _retention_count = 0
+        _retention_rounds = 0
+    try:
+        from evo.round_ttl import ttl_expired as _ttl_exp_ap
+    except Exception:
+        try:
+            from round_ttl import ttl_expired as _ttl_exp_ap
+        except Exception:
+            _ttl_exp_ap = None
+    try:
+        from evo.holder import round_now as _rnow_ap
+    except Exception:
+        try:
+            from holder import round_now as _rnow_ap
+        except Exception:
+            _rnow_ap = None
+    try:
+        _rnd_ap = int(_rnow_ap()) if _rnow_ap is not None else 0
+    except Exception:
+        _rnd_ap = 0
+    _cmap_ap = {}
+    try:
+        with open(os.path.join(os.path.dirname(__file__), '..', '..', 'var', 'state',
+                               'holder_state.json'), 'r', encoding='utf-8-sig') as _hs_ap:
+            _cmap_ap = (json.load(_hs_ap) or {}).get('rule_created_rounds') or {}
+        if not isinstance(_cmap_ap, dict):
+            _cmap_ap = {}
+    except Exception:
+        _cmap_ap = {}
     _del = 0
+    _cands = []
     for rule in engine.get_interceptions(active_only=False):
         if rule.lifecycle_status != 'archived':
             continue
         if (rule.triggered_count or 0) > 0 or (rule.ignored_count or 0) > 0 or (rule.block_count or 0) > 0:
             continue  # 有历史触发的保留
-        _ref = rule.created_at or rule.last_triggered
-        if not _ref:
+        _rid_c = str(getattr(rule, 'id', '') or '')
+        _ref_round_c = int(getattr(rule, 'created_round', 0) or 0) or int(
+            _cmap_ap.get(_rid_c, 0) or 0
+        )
+        _cands.append((rule, _ref_round_c))
+    _over = set()
+    if _retention_count > 0 and len(_cands) > _retention_count:
+        _ordered = sorted(_cands, key=lambda x: (x[1], str(x[0].id)), reverse=True)
+        for _ru, _bb in _ordered[_retention_count:]:
+            _over.add(str(_ru.id))
+    for rule, _ref_round_c in _cands:
+        _rid = str(getattr(rule, 'id', '') or '')
+        _hit = _ttl_exp_ap(_rnd_ap, _ref_round_c, _retention_rounds) if _ttl_exp_ap else None
+        _why = ''
+        if _hit is True:
+            _why = '未触发 %d 轮 (>= %d)' % (_rnd_ap - _ref_round_c, _retention_rounds)
+        elif _hit is False:
             continue
-        try:
-            _base = _dt.fromisoformat(_ref)
-            if _base.tzinfo is not None:
-                _base = _base.replace(tzinfo=None)
-        except Exception:
+        elif _retention_count > 0:
+            if _rid in _over:
+                _why = '超出条数窗 %d 条' % _retention_count
+            else:
+                continue
+        else:
             continue
-        _age = (_now - _base).days
-        if _age >= _retention:
-            print(f"  [ARCHIVE-PURGE] 物理删除零触发 archived: {rule.id} (归档{_age}天)")
-            engine.delete_interception(rule.id)
-            _del += 1
+        print(f"  [ARCHIVE-PURGE] 物理删除零触发 archived: {rule.id} ({_why})")
+        engine.delete_interception(rule.id)
+        _del += 1
     if _del > 0:
-        print(f"  [ARCHIVE-PURGE] {_del} 条零触发 archived 规则超 {_retention} 天已物理清理（Shalou 语义记忆保留）")
+        print(f"  [ARCHIVE-PURGE] {_del} 条零触发 archived 规则已物理清理（Shalou 语义记忆保留）")
     return _del
 
 
@@ -2263,6 +2348,27 @@ def maintenance_staging_queue(engine):
     return _n
 
 
+# [ACC-OPS-125 2026-10-14] 守三深度复盘的**轮次窗**：
+#   刻度取自 `engine/due_tasks.py::rounds_for('deep_review')`（全仓「轮次刻度的唯一读取口」，
+#   与 §二「10轮」同源）—— 不在本文件另写一套刻度（ACC-OPS-122「两条尺子」同族教训）。
+#   `due_tasks` 不可 import（引擎被单独装载时）⇒ 退化为常量 10（与 DUE_ROUNDS 同值，语义不变）。
+_DEEP_REVIEW_ROUNDS_DEFAULT = 10
+
+
+def _deep_review_window_rounds():
+    """[ACC-OPS-125] 守三深度复盘的轮次窗（读 `due_tasks.rounds_for`；不可读 ⇒ 10）。"""
+    try:
+        import sys as _sys
+        _eng = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if _eng not in _sys.path:
+            _sys.path.append(_eng)
+        from due_tasks import rounds_for as _rf
+        _w = int(_rf('deep_review') or _DEEP_REVIEW_ROUNDS_DEFAULT)
+        return _w if _w > 0 else _DEEP_REVIEW_ROUNDS_DEFAULT
+    except Exception:
+        return _DEEP_REVIEW_ROUNDS_DEFAULT
+
+
 def run_maintenance():
 
 
@@ -2277,6 +2383,15 @@ def run_maintenance():
 
 
     print("[TOOL] 开始执行定期维护...")
+
+    # 止观门封存维护属于本 JOB，而不是 pacemaker.classify() 的隐藏副作用。
+    # 该 JOB 只由 due_tasks 的 40 轮刻度触发；helper 内部也只读轮次戳。
+    try:
+        _closure_maint = _get_pacemaker_inst().run_closure_maintenance()
+        if not _closure_maint.get("ok"):
+            print(f"  [CLOSURE] 轮次维护跳过: {_closure_maint}")
+    except Exception as _ce:
+        print(f"  [CLOSURE] 轮次维护异常: {_ce}")
 
 
     ignored_rules = tracker.get_ignored_rules(threshold=0.8)
@@ -2314,67 +2429,66 @@ def run_maintenance():
     # 4.3 生命周期管理: cached 规则超期自动归档
     try:
         _cfg_path = os.path.join(os.path.dirname(__file__), '..', 'config', 'config.toml')
-        _max_age_days = 30
+        _cached_max_rounds = 0
+        _cfg = {}
         if os.path.isfile(_cfg_path):
             import tomllib
             with open(_cfg_path, 'r', encoding='utf-8-sig') as _f:
                 _cfg = tomllib.loads(_f.read())
-            _max_age_days = _cfg.get('maintenance', {}).get('cached_max_age_days', 30)
+            # [ACC-OPS-122 2026-10-14] 补上**被漏读**的轮次键：config 早已声明 `cached_max_rounds`
+            #   （W1-G 2026-10-04 全去时间化），但本处**从未读过它** ⇒ 死键 +「声明轮次化、实现日历」
+            #   （与 ACC-OPS-111 同族：同一语义两把尺子）。
+            try:
+                _cached_max_rounds = int((_cfg.get('maintenance', {}).get('rounds', {}) or {}).get(
+                    'cached_max_rounds', 0) or 0)
+            except Exception:
+                _cached_max_rounds = 0
     except Exception:
-        _max_age_days = 30
-    _now_dt = datetime.now()
+        _cached_max_rounds = 0
+    try:
+        from evo.round_ttl import ttl_expired as _ttl_exp
+    except Exception:
+        from round_ttl import ttl_expired as _ttl_exp
+    try:
+        from evo.holder import round_now as _rnow_ca
+    except Exception:
+        try:
+            from holder import round_now as _rnow_ca
+        except Exception:
+            _rnow_ca = None
+    try:
+        _rnd_ca = int(_rnow_ca()) if _rnow_ca is not None else 0
+    except Exception:
+        _rnd_ca = 0
+    _cmap_ca = {}
+    try:
+        with open(os.path.join(os.path.dirname(__file__), '..', '..', 'var', 'state',
+                               'holder_state.json'), 'r', encoding='utf-8-sig') as _hs_ca:
+            _cmap_ca = (json.load(_hs_ca) or {}).get('rule_created_rounds') or {}
+        if not isinstance(_cmap_ca, dict):
+            _cmap_ca = {}
+    except Exception:
+        _cmap_ca = {}
     for rule in engine.get_interceptions(active_only=False):
         if rule.lifecycle_status != 'cached':
             continue
-        if rule.valid_until:
-            try:
-                if _now_dt > datetime.fromisoformat(rule.valid_until):
-                    engine.update_interception(rule.id, lifecycle_status='archived')
-                    print(f"  [ARCHIVE] cached 规则过期: {rule.id} (valid_until={rule.valid_until})")
-                    continue
-            except Exception:
-                pass
-        if rule.last_triggered:
-            try:
-                _age = (_now_dt - datetime.fromisoformat(rule.last_triggered)).days
-                if _age >= _max_age_days:
-                    engine.update_interception(rule.id, lifecycle_status='archived')
-                    print(f"  [ARCHIVE] cached 规则未触发 {_age}天: {rule.id}")
-            except Exception:
-                pass
-        if not rule.last_triggered and rule.created_at:
-            try:
-                _age = (_now_dt - datetime.fromisoformat(rule.created_at)).days
-                if _age >= _max_age_days:
-                    engine.update_interception(rule.id, lifecycle_status='archived')
-                    print(f"  [ARCHIVE] cached 规则从未触发 {_age}天: {rule.id}")
-            except Exception:
-                pass
+        # [ACC-OPS-122 2026-10-14] **轮次优先**：基准轮次 = `rule.created_round` →
+        #   `var/state/holder_state.json::rule_created_rounds`（holder 物化的首见轮次）。
+        #   轮次不可判时保守跳过，不读取自然时间。
+        _ca_ref = int(getattr(rule, 'created_round', 0) or 0) or int(
+            _cmap_ca.get(str(getattr(rule, 'id', '') or ''), 0) or 0)
+        _ca_hit = _ttl_exp(_rnd_ca, _ca_ref, _cached_max_rounds)
+        if _ca_hit is True:
+            engine.update_interception(rule.id, lifecycle_status='archived')
+            print(f"  [ARCHIVE] cached 规则未触发 {_rnd_ca - _ca_ref}轮 (>= {_cached_max_rounds}): {rule.id}")
+            continue
+        if _ca_hit is False:
+            continue
 
-    # P2a（2026-08-25）：攻七成功模式生命周期——active 模式 30 天未触发 → deprecating
-    #（降权不删除，攻七是经验资产；60 天仍未触发由 cycle_gongqi 归档兜底）
-    try:
-        _pat_max_age = _max_age_days  # 30
-        for _pat in engine.get_patterns(active_only=True):
-            _pat_last = getattr(_pat, "last_triggered", "") or ""
-            if _pat_last:
-                try:
-                    _pat_age = (_now_dt - datetime.fromisoformat(_pat_last)).days
-                    if _pat_age >= _pat_max_age:
-                        engine.update_pattern(_pat.id, lifecycle_status="deprecating")
-                        print(f"  [PAT-DECAY] 模式降权(长期未触发): {_pat.id} (最后触发{_pat_age}天前)")
-                except Exception:
-                    pass
-            elif getattr(_pat, "created_at", "") or "":
-                try:
-                    _pat_age = (_now_dt - datetime.fromisoformat(_pat.created_at)).days
-                    if _pat_age >= _pat_max_age:
-                        engine.update_pattern(_pat.id, lifecycle_status="deprecating")
-                        print(f"  [PAT-DECAY] 模式降权(从未触发): {_pat.id} (创建{_pat_age}天)")
-                except Exception:
-                    pass
-    except Exception as _pe:
-        print(f"  [PAT-DECAY] 攻七模式生命周期跳过: {_pe}")
+    # 攻七空闲生命周期不在每轮 maintenance 中消费。
+    # self_mirror.round 会随钩子事件高速推进，直接套用
+    # pattern.active_layer_rounds 会在单会话内把经验库误判为长期未使用。
+    # 该窗口仅允许后续由专用维护任务按用户轮次口径执行。
 
     for rule in engine.get_interceptions(active_only=True):
 
@@ -2389,43 +2503,50 @@ def run_maintenance():
 
 
     # P1 #1: 规则半衰期(简化版)
+    # [ACC-OPS-127 2026-10-14] 规则半衰期与 deprecating 保留窗只使用轮次口径。
     try:
-        _max_age = _max_age_days  # 从配置读取（30天）
-        _now_dt = datetime.now()
+        _hl_rounds = 0
+        _dep_rounds = 0
+        try:
+            _rr_hf = (_cfg.get('maintenance', {}) or {}).get('rounds', {}) or {}
+            _hl_rounds = int(_rr_hf.get('rule_half_life_rounds', 0) or 0)
+            _dep_rounds = int(_rr_hf.get('deprecating_retention_rounds', 0) or 0)
+        except Exception:
+            _hl_rounds = 0
+            _dep_rounds = 0
         _dep_count = 0
         _arc_count = 0
         for rule in engine.get_interceptions(active_only=True):
-            # 规则已活跃但从未触发 → 降权
-            if not rule.last_triggered and rule.created_at:
-                try:
-                    _age = (_now_dt - datetime.fromisoformat(rule.created_at)).days
-                    if _age >= _max_age:
-                        engine.update_interception(rule.id, lifecycle_status="deprecating")
-                        print(f"  [DECAY] 降权(从未触发): {rule.id} (创建{_age}天)")
-                        _dep_count += 1
-                except Exception:
-                    pass
-            # 规则已活跃但长期未触发 → 降权
-            elif rule.last_triggered and rule.triggered_count <= 1:
-                try:
-                    _last = (_now_dt - datetime.fromisoformat(rule.last_triggered)).days
-                    if _last >= _max_age:
-                        engine.update_interception(rule.id, lifecycle_status="deprecating")
-                        print(f"  [DECAY] 降权(长期未触发): {rule.id} (最后触发{_last}天前)")
-                        _dep_count += 1
-                except Exception:
-                    pass
-        # deprecating 超期 → 归档
+            if (rule.triggered_count or 0) > 1:
+                continue
+            if not rule.last_triggered and not rule.created_at:
+                continue
+            _rid_hf = str(getattr(rule, 'id', '') or '')
+            _ref_round_hf = int(getattr(rule, 'last_triggered_round', 0) or 0) or int(
+                getattr(rule, 'created_round', 0) or 0) or int(_cmap_ca.get(_rid_hf, 0) or 0)
+            _hl_hit = _ttl_exp(_rnd_ca, _ref_round_hf, _hl_rounds)
+            if _hl_hit is True:
+                _why_hf = f"未触发 {_rnd_ca - _ref_round_hf}轮 (>= {_hl_rounds})"
+            else:
+                continue
+            engine.update_interception(rule.id, lifecycle_status="deprecating")
+            print(f"  [DECAY] 降权: {rule.id} ({_why_hf})")
+            _dep_count += 1
+        # deprecating 超期 → 归档（仅轮次）
         for rule in engine.get_interceptions(active_only=False):
-            if rule.lifecycle_status == "deprecating" and rule.created_at:
-                try:
-                    _age = (_now_dt - datetime.fromisoformat(rule.created_at)).days
-                    if _age >= _max_age * 2:  # 60天
-                        engine.update_interception(rule.id, lifecycle_status="archived")
-                        print(f"  [ARCHIVE] deprecating→归档: {rule.id} (创建{_age}天)")
-                        _arc_count += 1
-                except Exception:
-                    pass
+            if rule.lifecycle_status != "deprecating" or not rule.created_at:
+                continue
+            _rid_dp = str(getattr(rule, 'id', '') or '')
+            _ref_round_dp = int(getattr(rule, 'created_round', 0) or 0) or int(
+                _cmap_ca.get(_rid_dp, 0) or 0)
+            _da_hit = _ttl_exp(_rnd_ca, _ref_round_dp, _dep_rounds)
+            if _da_hit is True:
+                _why_dp = f"创建 {_rnd_ca - _ref_round_dp}轮 (>= {_dep_rounds})"
+            else:
+                continue
+            engine.update_interception(rule.id, lifecycle_status="archived")
+            print(f"  [ARCHIVE] deprecating→归档: {rule.id} ({_why_dp})")
+            _arc_count += 1
         if _dep_count > 0 or _arc_count > 0:
             print(f"  [DECAY] {_dep_count} 降权, {_arc_count} 归档")
     except Exception as e:
@@ -2435,7 +2556,7 @@ def run_maintenance():
     from_patterns = generalize_from_patterns()
     if from_patterns:
         print(f"  [DGEN] 举一反三: 从成功模式创建 {len(from_patterns)} 条规则")
-        # P1: 同步写入 meta experience → abstract 空间
+        # P1: 元经验同步写入通用 codex；abstract 仅由 W03 写入
         for _rp in from_patterns[:3]:
             try:
                 _insight = _rp.get("action", _rp.get("trigger_condition", ""))[:100]
@@ -2445,8 +2566,18 @@ def run_maintenance():
                     engine.add_meta(_meta)
                     if hasattr(engine, "_shalou") and engine._shalou:
                         _muid = f"meta_auto_{_dt2.now().strftime('%Y%m%d_%H%M%S')}"
-                        engine._shalou.add_unit(text=_insight, source="diegin_meta", uid=_muid, space=engine._shalou.SPACE_ABSTRACT)
-                print(f"    [META] abstract: {_insight[:50]}")
+                        engine._shalou.add_unit(
+                            text=_insight,
+                            source="diegin_meta",
+                            uid=_muid,
+                            space=engine._shalou.SPACE_CODEX,
+                            metadata={
+                                "schema": "diegin.meta_experience.v1",
+                                "semantic_kind": "meta_experience",
+                                "writer": "diegin_meta_auto",
+                            },
+                        )
+                print(f"    [META] codex: {_insight[:50]}")
             except Exception:
                 pass
 
@@ -2479,6 +2610,17 @@ def run_maintenance():
     staging_rules = [r for r in engine.get_interceptions(active_only=False) if r.lifecycle_status == "staging"]
     promoted = 0
     archived = 0
+    try:
+        from rule_engine import _state_round as _ac_state_round2
+        from abstract_chain import (
+            existing_abstract_for_rule as _existing_abstract_for_rule,
+            verify_abstract as _verify_abstract_chain,
+        )
+        _ac_verify_round = int(_ac_state_round2() or 0)
+    except Exception:
+        _existing_abstract_for_rule = None
+        _verify_abstract_chain = None
+        _ac_verify_round = 0
     for rule in staging_rules:
         total = rule.triggered_count + rule.ignored_count + rule.block_count
         if total >= 3:
@@ -2487,10 +2629,64 @@ def run_maintenance():
             if rate >= 0.667:
                 engine.update_interception(rule.id, lifecycle_status="active")
                 promoted += 1
+                if _existing_abstract_for_rule is not None:
+                    try:
+                        _acid = _existing_abstract_for_rule(
+                            base_rule_id=rule.id,
+                            generalized_condition=rule.trigger_condition,
+                            generalized_action=rule.action,
+                            created_round=int(
+                                getattr(rule, "created_round", 0)
+                                or _ac_verify_round
+                            ),
+                        )
+                        if _acid:
+                            _verify_abstract_chain(
+                                abstract_uid=_acid,
+                                verdict="true",
+                                created_round=_ac_verify_round,
+                                evidence=[{
+                                    "triggered_count": rule.triggered_count,
+                                    "ignored_count": rule.ignored_count,
+                                    "block_count": rule.block_count,
+                                    "success_rate": round(rate, 4),
+                                }],
+                                support_score=rate,
+                                evaluator="rule_staging_verification",
+                            )
+                    except Exception as _ac_ve:
+                        print("  [W10] abstract verification error: %s" % type(_ac_ve).__name__)
                 print(f"  [PROMOTE] staging->active: {rule.id} (rate={rate:.0%})")
             else:
                 engine.update_interception(rule.id, lifecycle_status="archived")
                 archived += 1
+                if _existing_abstract_for_rule is not None:
+                    try:
+                        _acid = _existing_abstract_for_rule(
+                            base_rule_id=rule.id,
+                            generalized_condition=rule.trigger_condition,
+                            generalized_action=rule.action,
+                            created_round=int(
+                                getattr(rule, "created_round", 0)
+                                or _ac_verify_round
+                            ),
+                        )
+                        if _acid:
+                            _verify_abstract_chain(
+                                abstract_uid=_acid,
+                                verdict="false",
+                                created_round=_ac_verify_round,
+                                evidence=[{
+                                    "triggered_count": rule.triggered_count,
+                                    "ignored_count": rule.ignored_count,
+                                    "block_count": rule.block_count,
+                                    "success_rate": round(rate, 4),
+                                }],
+                                support_score=rate,
+                                evaluator="rule_staging_verification",
+                            )
+                    except Exception as _ac_ve:
+                        print("  [W10] abstract verification error: %s" % type(_ac_ve).__name__)
                 print(f"  [ARCHIVE] staging->archived: {rule.id} (low rate={rate:.0%})")
         else:
             print(f"  [HOLD] staging: {rule.id} (only {total} eval(s), need >=3)")
@@ -2532,13 +2728,59 @@ def run_maintenance():
                 _cfg = tomllib.loads(_f.read())
             _qf_enabled = _cfg.get('evidence_vault', {}).get('quarterly_falsification_enabled', True)
         if _qf_enabled:
-            _last_qf = getattr(tracker, '_last_quarterly_falsification', None)
+            # [ACC-OPS-122 2026-10-14] **去时钟**：季度证伪的**触发判据**由「墙钟季度 `YYYY-Qn`」改为**轮次差**。
+            #   病根（实测）：原判据读 `tracker._last_quarterly_falsification`（**进程内属性、从未持久化**）
+            #   ⇒ 每开一个新进程读数都是 `None` ⇒ 「名义季度、实际**每轮**」都在跑，且每跑一次就对重复
+            #   失效规则再降权一次（`conf = max(0.5, conf*0.7)`）。墙钟季度字符串**保留**，但只作**登记**字段。
+            try:
+                from evo.round_ttl import quarterly_due as _qf_due
+            except Exception:
+                from round_ttl import quarterly_due as _qf_due
+            if '_cfg' not in dir():
+                _cfg = {}
+            try:
+                _qf_win = int((_cfg.get('maintenance', {}).get('rounds', {}) or {}).get(
+                    'quarterly_falsification_rounds', 500) or 500)
+            except Exception:
+                _qf_win = 500
+            _qf_state_p = os.path.join(os.path.dirname(__file__), '..', '..', 'var', 'state',
+                                       'quarterly_falsification.json')
+            try:
+                with open(_qf_state_p, 'r', encoding='utf-8') as _qff:
+                    _qf_state = json.load(_qff) or {}
+            except Exception:
+                _qf_state = {}
+            if not isinstance(_qf_state, dict):
+                _qf_state = {}
+            _rnd_qf = 0
+            try:
+                from evo.holder import round_now as _rnow_qf
+            except Exception:
+                try:
+                    from holder import round_now as _rnow_qf
+                except Exception:
+                    _rnow_qf = None
+            try:
+                _rnd_qf = int(_rnow_qf()) if _rnow_qf is not None else 0
+            except Exception:
+                _rnd_qf = 0
             _now_q = f"{datetime.now().year}-Q{(datetime.now().month - 1) // 3 + 1}"
-            if _last_qf != _now_q:
-                from evidence_vault import get_vault
-                _vault = get_vault()
-                _qr = _vault.run_quarterly_falsification()
-                tracker._last_quarterly_falsification = _now_q
+            if _qf_due(_rnd_qf, int(_qf_state.get('last_round', 0) or 0), _qf_win):
+                _qf_state['last_round'] = _rnd_qf
+                _qf_state['last_quarter'] = _now_q
+                _qf_state['last_at'] = datetime.now().isoformat()
+                _qf_state['window_rounds'] = _qf_win
+                try:
+                    os.makedirs(os.path.dirname(_qf_state_p), exist_ok=True)
+                    with open(_qf_state_p, 'w', encoding='utf-8') as _qff:
+                        json.dump(_qf_state, _qff, ensure_ascii=False, indent=2)
+                except Exception:
+                    pass
+                # Run the audit before reading its result.  The round-based
+                # trigger was added without retaining this producer call,
+                # which made maintenance report NameError and silently skip
+                # the quarter's falsification work.
+                _qr = _get_vault_inst().run_quarterly_falsification()
                 if _qr.get('needs_revision'):
                     print(f"  [QF] 建议: {len(_qr.get('repeated_failures', []))} 个失效模式需修订")
                     # v3.5：实际复审 —— 重复失效规则降权 + 标记 deprecating
@@ -2575,32 +2817,71 @@ def run_maintenance():
     except Exception as _e:
         print(f"  [ATTRIB] 归因回溯跳过: {_e}")
 
-    # === Phase 4.1: 守三深度复盘(每日) ===
+    # === Phase 4.1: 守三深度复盘（轮次口径）===
+    # [ACC-OPS-125 2026-10-14] **去时钟**：原判据读 `tracker._last_deep_review`（**进程内属性**）——
+    #   钩子每次调用都是**新进程** ⇒ 读数恒为 `None` ⇒ 置为当下后**永不进入复盘体**
+    #   ⇒ 「名义每 24h、实际从不」（与 A122 的 `tracker._last_quarterly_falsification` 同族，
+    #   只是坏法相反：那边是『实际每轮』，这边是『实际从不』）。
+    #   改法：轮次优先（窗 = `_deep_review_window_rounds()`），**不可判 ⇒ 退化**到日历 24h
+    #   （轮次与时间戳双缺 = 首见 ⇒ 跑一次并落基线，防迁移后永久静默）；状态落盘
+    #   `var/state/maintenance_marks.json`。
     try:
         import datetime as _dt
         _now = _dt.datetime.now()
-        _last_deep = getattr(tracker, "_last_deep_review", None)
-        if _last_deep is None:
-            tracker._last_deep_review = _now.isoformat()
-        else:
+        try:
+            from evo.round_ttl import ttl_expired as _ttl_exp_dr
+        except Exception:
+            from round_ttl import ttl_expired as _ttl_exp_dr
+        try:
+            from evo.holder import round_now as _rnow_dr
+        except Exception:
             try:
-                _last = _dt.datetime.fromisoformat(_last_deep)
-                _elapsed = (_now - _last).total_seconds() / 3600
-                if _elapsed >= 24:
-                    _all = engine.get_interceptions(active_only=False)
-                    _alerting = [r for r in _all if getattr(r, "lifecycle_status", "") == "alerting"]
-                    _blocking = [r for r in _all if getattr(r, "lifecycle_status", "") == "blocking"]
-                    _low_conf = [r for r in engine.get_interceptions(active_only=True) if (getattr(r, "confidence", 5.0) or 5.0) < 2.5]
-                    if _alerting:
-                        print(f"  [DEEP_REVIEW] 深度复盘: {len(_alerting)} 条告警规则")
-                    if _blocking:
-                        print(f"  [DEEP_REVIEW] 深度复盘: {len(_blocking)} 条阻断规则")
-                    if _low_conf:
-                        for r in _low_conf:
-                            print(f"  [DEEP_REVIEW] 低置信度: {r.id} (conf={r.confidence:.1f})")
-                    tracker._last_deep_review = _now.isoformat()
+                from holder import round_now as _rnow_dr
             except Exception:
-                tracker._last_deep_review = _now.isoformat()
+                _rnow_dr = None
+        try:
+            _rnd_dr = int(_rnow_dr()) if _rnow_dr is not None else 0
+        except Exception:
+            _rnd_dr = 0
+        _dr_win = _deep_review_window_rounds()
+        _mk_p = os.path.join(os.path.dirname(__file__), '..', '..', 'var', 'state', 'maintenance_marks.json')
+        try:
+            with open(_mk_p, 'r', encoding='utf-8') as _mkf:
+                _mk = json.load(_mkf) or {}
+            if not isinstance(_mk, dict):
+                _mk = {}
+        except Exception:
+            _mk = {}
+        _due_dr = _ttl_exp_dr(_rnd_dr, int(_mk.get('deep_review_round', 0) or 0), _dr_win)
+        if _due_dr is None:
+            _last_at_dr = str(_mk.get('deep_review_at', '') or '')
+            try:
+                _due_dr = (not _last_at_dr) or (
+                    (_now - _dt.datetime.fromisoformat(_last_at_dr)).total_seconds() >= 86400)
+            except Exception:
+                _due_dr = True
+        if _due_dr:
+            _all = engine.get_interceptions(active_only=False)
+            _alerting = [r for r in _all if getattr(r, "lifecycle_status", "") == "alerting"]
+            _blocking = [r for r in _all if getattr(r, "lifecycle_status", "") == "blocking"]
+            _low_conf = [r for r in engine.get_interceptions(active_only=True)
+                         if (getattr(r, "confidence", 5.0) or 5.0) < 2.5]
+            if _alerting:
+                print(f"  [DEEP_REVIEW] 深度复盘: {len(_alerting)} 条告警规则")
+            if _blocking:
+                print(f"  [DEEP_REVIEW] 深度复盘: {len(_blocking)} 条阻断规则")
+            if _low_conf:
+                for r in _low_conf:
+                    print(f"  [DEEP_REVIEW] 低置信度: {r.id} (conf={r.confidence:.1f})")
+            _mk['deep_review_round'] = _rnd_dr
+            _mk['deep_review_at'] = _now.isoformat()
+            _mk['deep_review_window_rounds'] = _dr_win
+            try:
+                os.makedirs(os.path.dirname(_mk_p), exist_ok=True)
+                with open(_mk_p, 'w', encoding='utf-8') as _mkf:
+                    json.dump(_mk, _mkf, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
     except Exception:
         pass
     engine.save_all()
@@ -2634,7 +2915,8 @@ def run_maintenance():
     except Exception as _e:
         print(f"  [HEALTH] 健康看板跳过: {_e}")
 
-    # 恒常门：30天快照清理（paused/blocked 超时任务自动清理；completed/abandoned 永久保留）
+    # 恒常门：[P1-6 全去时间化] 保留期分层清理 —— 认知层条数窗（200 条）超窗者**先冷存再淘汰**
+    # （运维层回写 status=expired），每次最多 50 条；不再用「30 天」时间窗。
     try:
         _cg = _get_constancy_inst()
         _removed = _cg.cleanup_expired()
@@ -2704,19 +2986,29 @@ def run_maintenance():
         if os.path.isfile(_sp2):
             with open(_sp2, 'r', encoding='utf-8') as _sf2:
                 _st2 = json.load(_sf2)
-            _ttl2 = _cfg.get('maintenance', {}).get('strike_ttl_days', 14) if '_cfg' in dir() else 14
-            _now2 = datetime.now()
+            if '_ttl_exp' not in dir():
+                try:
+                    from evo.round_ttl import ttl_expired as _ttl_exp
+                except Exception:
+                    from round_ttl import ttl_expired as _ttl_exp
+            if '_rnd_ca' not in dir():
+                _rnd_ca = 0
+            # strike 只按轮次 TTL；轮次不可判时保留，不退化到日历。
+            try:
+                _ttl2_r = int((_cfg.get('maintenance', {}).get('rounds', {}) or {}).get('strike_ttl_rounds', 0) or 0) if '_cfg' in dir() else 0
+            except Exception:
+                _ttl2_r = 0
             _ch2 = False
             for _et2 in list(_st2.keys()):
-                _last2 = _st2[_et2].get('last_seen', '')
-                if _last2:
-                    try:
-                        if (_now2 - datetime.fromisoformat(_last2)).days >= _ttl2:
-                            del _st2[_et2]
-                            _ch2 = True
-                            print(f"  [CLEAN] strike 过期清理: {_et2} (最后触发 {_last2[:10]})")
-                    except Exception:
-                        pass
+                _lsr2 = int(_st2[_et2].get('last_seen_round', 0) or 0)
+                _hit2 = _ttl_exp(_rnd_ca, _lsr2, _ttl2_r)
+                if _hit2 is True:
+                    del _st2[_et2]
+                    _ch2 = True
+                    print(f"  [CLEAN] strike 过期清理: {_et2} (末次 r{_lsr2})")
+                    continue
+                if _hit2 is False:
+                    continue
             if _ch2:
                 with open(_sp2, 'w', encoding='utf-8') as _sf2:
                     json.dump(_st2, _sf2, ensure_ascii=False, indent=2)
@@ -2742,7 +3034,7 @@ def run_maintenance():
     except Exception as _e2:
         print(f"  [DGEN] dgen_evolve 接入跳过: {_e2}")
 
-    # v3.7.2 记忆代谢：Shalou 经验类空间时间衰减 + 自动休眠（权威空间豁免）
+    # 记忆代谢：Shalou 经验类空间按轮次龄衰减 + 自动休眠（权威空间豁免）
     try:
         _evo_dir2 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         if _evo_dir2 not in sys.path:
@@ -2899,13 +3191,13 @@ def closure_open(item_id, description, context=None):
 
 def closure_close(item_id, summary='', result='completed', status='completed',
                  intent_summary='', completion_criteria='', pending_items=None,
-                 parent_task_id='', snapshot=None):
+                 parent_task_id='', snapshot=None, round_no=None):
     """止观门：封存事项（定稿四态 + 状态摘要 + 执行轨迹只读快照）"""
     cg = _get_closure_inst()
     return cg.close(item_id, summary, result, status=status,
                     intent_summary=intent_summary, completion_criteria=completion_criteria,
                     pending_items=pending_items, parent_task_id=parent_task_id,
-                    snapshot=snapshot)
+                    snapshot=snapshot, round_no=round_no, seal=True)
 
 def closure_readonly_snapshot(item_id):
     """止观门：封存后只读豁免权——守三应急复盘只读访问执行轨迹快照"""
@@ -2974,6 +3266,72 @@ def constancy_resume(task_id):
     if _ok:
         _constancy_archive("resume", task_id)
     return _ok
+
+def restore_task(task_id, reason='', authorize_round=None, force=False):
+    # [v1.3.1 S4b] 恒常门·显式恢复通道（沙漏 4.2 restore_task 的落地实现）。
+    #   守卫: (1) 任务存在且 status in (abandoned, blocked, paused)
+    #         (2) WAL 通道已落地可用（wal.jsonl 存在 + wal_state 契约可读）
+    #         (3) 显式授权（authorize_round 非空 或 force=True）
+    #   落盘: task_restored 审计事件（带轮次） + status -> paused + revive_* 字段。
+    import os as _os2
+    import sys as _sys2
+    _eg = _os2.path.dirname(_os2.path.dirname(_os2.path.abspath(__file__)))
+    if _eg not in _sys2.path:
+        _sys2.path.insert(0, _eg)
+    out = {'task_id': str(task_id or ''), 'restored': False, 'status_before': None,
+           'status_after': None, 'guards': {}}
+    try:
+        _inst = _get_constancy_inst()
+    except Exception:
+        out['error'] = 'registry_unavailable'
+        return out
+    _t = (getattr(_inst, '_tasks', {}) or {}).get(str(task_id or ''))
+    if not _t:
+        out['error'] = 'task_not_found'
+        return out
+    out['status_before'] = _t.get('status')
+    try:
+        from local_wal import status as _wstatus
+        _wv = _wstatus()
+        out['wal_view'] = _wv
+        out['guards']['channel_ready'] = bool(_wv.get('wal_exists')) and bool(_wv.get('state_schema_version'))
+    except Exception as _e:
+        out['guards']['channel_ready'] = False
+        out['wal_probe_error'] = type(_e).__name__
+    if not out['guards']['channel_ready']:
+        out['error'] = 'wal_channel_not_ready'
+        return out
+    try:
+        from evo.audit_v131 import resolve_round_id as _rri
+        _rid = int(_rri(None))
+    except Exception:
+        _rid = 0
+    out['round_id'] = _rid
+    try:
+        _ok = _inst.restore(str(task_id), reason=reason, round_id=_rid,
+                            authorize_round=authorize_round, force=force)
+    except Exception as _e:
+        out['error'] = 'restore_failed:' + type(_e).__name__
+        return out
+    out['restored'] = bool(_ok)
+    if not _ok:
+        out['error'] = 'guard_rejected'
+        return out
+    out['status_after'] = 'paused'
+    try:
+        _constancy_archive('resume', str(task_id))
+    except Exception:
+        pass
+    try:
+        from evo.audit_v131 import write_audit as _wa
+        _wa('task_restored', 'engine', 'constancy', round_id=_rid, actor='manual',
+            severity='warn',
+            extra={'task_id': str(task_id), 'reason': str(reason)[:300],
+                   'old_value': str(out['status_before']), 'new_value': 'paused'})
+    except Exception:
+        pass
+    return out
+
 
 def constancy_complete(task_id):
     """恒常门：标记完成"""
@@ -3184,18 +3542,57 @@ def get_self_mirror():
     """获取自照镜（方向之镜）实例"""
     return _get_self_mirror_inst()
 
-def mirror_tick():
-    """自照镜：每轮调用——轮次+1，勇气信号 ×0.6 半衰期衰减"""
-    return _get_self_mirror_inst().tick()
+def mirror_tick(has_user_input=False):
+    """推进唯一一轮，并完成一次完整入口检查点。
+
+    轮次仍以 ``self_mirror.round`` 为唯一真源；checkpoint_count 由
+    runtime_state 在同一入口检查内派生到 engine_state。
+    """
+    courage = _get_self_mirror_inst().tick()
+    try:
+        try:
+            from evo.holder import round_now
+            from evo.runtime_state import (
+                advance_entry_checkpoint,
+                advance_silent_lockout_recovery,
+                p1_diagnosis,
+            )
+        except ImportError:
+            from holder import round_now
+            from runtime_state import (
+                advance_entry_checkpoint,
+                advance_silent_lockout_recovery,
+                p1_diagnosis,
+            )
+
+        round_id = int(round_now() or 0)
+        if round_id > 0:
+            advance_entry_checkpoint(
+                round_id=round_id,
+                has_user_input=bool(has_user_input),
+            )
+            diagnosis = p1_diagnosis("engine_state_recovery")
+            advance_silent_lockout_recovery(
+                round_id=round_id,
+                diagnosis_ok=bool(diagnosis.get("ok")),
+            )
+    except Exception as exc:
+        try:
+            from tracker import _diag
+        except Exception:
+            _diag = None
+        if _diag is not None:
+            _diag("[RUNTIME-STATE] entry sync skipped: %s" % str(exc)[:160])
+    return courage
 
 def mirror_add_courage(amount=0.5, reason="", pending=True):
     """自照镜：勇气信号——主动冒险获得超额收益 → P6 正面加权（对冲纠偏偏好）"""
     return _get_self_mirror_inst().add_courage(amount, reason, pending=pending)
 
 def mirror_run_if_due(emergency=False):
-    """自照镜：跟随守三深度复盘频率（每10轮或每日）触发自照，未到期静默跳过。
+    """自照镜：跟随守三深度复盘频率（每10轮且至少1检查点）触发，未到期静默跳过。
     emergency=True（守三应急复盘触发）：仅记录素材，不产出 P6 调权（定稿第九章）。
-    温启动（运维手册 2.1）：连续跳过≥5次 或 距上次≥3天 → 强制轻量校准模式（仅统计，不产 P6 调权）。"""
+    温启动（运维手册 2.1）：连续跳过≥5次 或 距上次≥120轮 → 强制轻量校准模式（仅统计，不产 P6 调权）。"""
     m = _get_self_mirror_inst()
     if m.should_mirror():
         m.reset_skip()

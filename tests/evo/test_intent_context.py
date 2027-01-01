@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -14,10 +15,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "engine")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "engine", "evo"))
 
 import call_diegin
+from evo.gongqi_candidates import process_due_success_candidates
 
 _SRC_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(call_diegin.__file__)))
 _SRC_STATE = os.path.join(_SRC_ROOT, "var", "state")
-_SNAP_FILES = ["current_intent.json", ".record_success_counter.json", "constancy_proactive.json",
+_SNAP_FILES = ["current_intent.json", ".record_success_counter.json", "success_candidates.json",
+               "constancy_proactive.json",
                # [2026-09-13] pre_reply 端到端会落库恒常门任务（引擎相对路径，非 CODEX_HOME）
                # → 一并快照/还原，避免测试污染源码库本地台账
                "constancy_tasks.json", "constancy_sessions.json",
@@ -98,10 +101,15 @@ def test_pre_reply_writes_intent_context(snap_restore, tmp_path):
     assert ii["task_id"]  # 恒常门已落库
 
 
-def test_record_success_rejects_inconsistent_triple(snap_restore):
-    """post_tool 带意图上下文 + 用户负面 + 一致性不足 → 三重门拒绝（不保存模式，无规则污染）"""
+def test_record_success_rejects_inconsistent_triple_on_next_round(snap_restore):
+    """PostTool 只入队；跨轮后的三重门拒绝，不保存模式。"""
+    import uuid
+    candidate_path = os.path.join(_SRC_STATE, "success_candidates.json")
+    if os.path.exists(candidate_path):
+        os.remove(candidate_path)
+    tool_name = "dgen_t3_probe_" + uuid.uuid4().hex[:10]
     payload = json.dumps({
-        "tool_name": "dgen_t3_probe_unrelated",
+        "tool_name": tool_name,
         "method": "清理文件",
         "intent_summary": "帮我清理开发目录的冗余文件",
         "result_text": "tsla market trend up 3.2%",
@@ -113,7 +121,20 @@ def test_record_success_rejects_inconsistent_triple(snap_restore):
         input=payload, capture_output=True, text=True, encoding="utf-8", timeout=60,
         cwd=os.path.join(_SRC_ROOT, "engine"))
     out = r.stdout.strip()
-    assert "rejected_triple_anchor" in out
     data = json.loads(out)
-    assert data.get("action") == "rejected_triple_anchor"
-    assert data.get("consistency") is not None and data["consistency"] < 0.5
+    assert data.get("action") == "queued"
+    with open(candidate_path, "r", encoding="utf-8") as fh:
+        queue = json.load(fh)
+    candidate = next(
+        x for x in queue["pending"]
+        if x["id"] == data["candidate_id"]
+    )
+    result = process_due_success_candidates(
+        "不对，结果与清理目标无关",
+        round_no=int(candidate["created_round"]) + 1,
+        path=Path(candidate_path),
+    )
+    assert result["rejected_count"] == 1
+    assert result["rejected"][0]["id"] == data["candidate_id"]
+    assert result["rejected"][0]["user_negative"] is True
+    assert result["rejected"][0]["intent_consistency"] < 0.5

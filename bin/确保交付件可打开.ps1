@@ -9,7 +9,7 @@
 # 用法：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File 确保交付件可打开.ps1 -DeliveryDir "E:\...\dgen-xxxx\outputs"
 #   powershell -NoProfile -ExecutionPolicy Bypass -File 确保交付件可打开.ps1          # 默认取 cwd 下唯一的 outputs 候选
-param([string]$DeliveryDir = "", [string]$WorkspaceRoot = "")
+param([string]$DeliveryDir = "", [string]$WorkspaceRoot = "", [string]$ProbeFile = "")
 $ErrorActionPreference = 'Stop'
 
 if (-not $DeliveryDir) { throw "必须指定 -DeliveryDir（本次交付目录的绝对路径）" }
@@ -19,6 +19,14 @@ if (-not $WorkspaceRoot -or $WorkspaceRoot.Trim() -eq "") { $WorkspaceRoot = (Ge
 $link = Join-Path $WorkspaceRoot "outputs"
 
 if ($real -eq $link) { Write-Output "本目录自带 outputs，无需联接。"; exit 0 }
+# [2026-09-14 09:2x 防自引用·实测] 若「工作区根」就是交付目录本身(或在其内部), 建联会落在交付目录里,
+# 形成 outputs\outputs -> outputs 的**自引用联接** ⇒ 任何递归扫描都会 outputs/outputs/outputs/... 爆炸
+# (实测 2026-09-12 14:16 已生成过一份, 直至 09-14 收归时才发现)。此处直接退出, 绝不建联/改指向。
+if ($WorkspaceRoot.TrimEnd('\') -eq $real -or $WorkspaceRoot.TrimEnd('\').StartsWith($real + '\')) {
+  Write-Output ("跳过：工作区根与交付目录相同或在其内部，建联会形成自引用：{0}" -f $WorkspaceRoot)
+  exit 0
+}
+
 
 if (Test-Path -LiteralPath $link) {
   $it = Get-Item -LiteralPath $link -Force
@@ -30,11 +38,31 @@ if (Test-Path -LiteralPath $link) {
     if ($real -eq (Get-Item -LiteralPath $tgt -Force).FullName) {
       Write-Output ("已就绪：{0} -> {1}" -f $link, $tgt)
     } else {
-      # ★ 跨会话防误伤：联接指向别的会话交付目录 → 只报告，不擅自改（改了会破坏那个会话）
-      Write-Output ("⚠ 联接已存在但指向【其它目录】：{0} -> {1}" -f $link, $tgt)
-      Write-Output ("  本次需要的目标：{0}" -f $real)
-      Write-Output  "  处置：若确认旧联接已无会话在用，请人工删除后再跑本脚本；本脚本不自动改指向。"
-      exit 2
+      # ★ 跨会话防误伤（原文）：联接指向别的会话交付目录 -> 默认只报告，不擅自改（改了会破坏那个会话）。
+      # ★★ 2026-09-14 加固（实测卡死）：原判定只看「目标目录是否存在」⇒ 只要联接被指到**任何**
+      #   存在的目录，就永远报 MISMATCH 并 exit 2，交付链**永久卡死**（实证：联接被改指到文档目录后，
+      #   交易轨所有 [名](outputs/x.md) 全部打不开，且自愈门每次都 exit 2 却不修复）。
+      #   现改为**证据判定**：若本次要交付的那个文件（-ProbeFile）**穿不过现有联接**
+      #   （即 <link>\<文件名> 不存在），说明这条联接服务不了本次交付 —— 那就改指到 -DeliveryDir；
+      #   反之（旧联接也能解析到同名文件）保持原样，绝不擅动。
+      $canServe = $false
+      if ($ProbeFile) {
+        $pn = Split-Path -Leaf $ProbeFile
+        if ($pn -and (Test-Path -LiteralPath (Join-Path $link $pn))) { $canServe = $true }
+      } else {
+        # 未给探针时保守处理：旧目标里若有同名 .md 可能服务得了，仍只报告不改
+        $canServe = $true
+      }
+      if ($canServe) {
+        Write-Output ("⚠ 联接已存在但指向【其它目录】：{0} -> {1}" -f $link, $tgt)
+        Write-Output ("  本次需要的目标：{0}" -f $real)
+        Write-Output  "  处置：若确认旧联接已无会话在用，请人工删除后再跑本脚本；本脚本不自动改指向。"
+        exit 2
+      }
+      $tgt0 = $tgt
+      [System.IO.Directory]::Delete($link, $false)   # 只删重解析点, 不动目标内容
+      New-Item -ItemType Junction -Path $link -Target $real | Out-Null
+      Write-Output ("已改指（原联接 {0} 解析不到本次交付件）：{1} -> {2}" -f $tgt0, $link, $real)
     }
   } else {
     cmd /c rmdir "$link" | Out-Null

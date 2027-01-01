@@ -5,7 +5,14 @@ import os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "engine"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "engine", "evo"))
 from evo import self_mirror
-from evo.self_mirror import SelfMirror, COURAGE_DECAY, COURAGE_MAX, MIRROR_EVERY_ROUNDS
+from evo.self_mirror import (
+    SelfMirror,
+    COURAGE_DECAY,
+    COURAGE_MAX,
+    MIRROR_EVERY_ROUNDS,
+    MIRROR_MIN_INTERVAL_CHECKPOINTS,
+    MIRROR_MIN_INTERVAL_ROUNDS,
+)
 
 
 def _make_mirror(tmp_path, monkeypatch):
@@ -33,8 +40,24 @@ def test_courage_cap_at_max(tmp_path, monkeypatch):
     assert m.active_courage() == COURAGE_MAX  # 不越上限
 
 
+def test_cold_start_mirror_survives_mirror_save(tmp_path, monkeypatch):
+    target = os.path.join(str(tmp_path), "self_mirror.json")
+    with open(target, "w", encoding="utf-8") as handle:
+        import json
+        json.dump(
+            {"round": 51, "cold_start": False, "cold_start_end_round": 50},
+            handle,
+        )
+    monkeypatch.setattr(self_mirror, "_get_state_path", lambda: target)
+    instance = SelfMirror()
+    instance.tick()
+    assert instance._state["cold_start"] is False
+    assert instance._state["cold_start_end_round"] == 50
+
+
 def test_should_mirror_every_10_rounds(tmp_path, monkeypatch):
     m = _make_mirror(tmp_path, monkeypatch)
+    monkeypatch.setattr(m, "_checkpoint_count", lambda: 10)
     assert m.should_mirror() is False
     m._state["round"] = MIRROR_EVERY_ROUNDS
     assert m.should_mirror() is True
@@ -42,21 +65,54 @@ def test_should_mirror_every_10_rounds(tmp_path, monkeypatch):
     assert m.should_mirror() is False
 
 
-def test_should_mirror_daily(tmp_path, monkeypatch):
-    import datetime
+def test_should_mirror_requires_round_and_checkpoint_gates(tmp_path, monkeypatch):
     m = _make_mirror(tmp_path, monkeypatch)
-    m._state["last_mirror_at"] = (datetime.datetime.now() - datetime.timedelta(days=2)).isoformat()
+    m._state["round"] = MIRROR_EVERY_ROUNDS + 10
+    m._state["last_mirror_round"] = 10
+    m._state["last_mirror_checkpoint"] = 100
+    monkeypatch.setattr(m, "_checkpoint_count", lambda: 100)
+    assert m.should_mirror() is False
+    assert MIRROR_MIN_INTERVAL_CHECKPOINTS == 1
+    assert MIRROR_MIN_INTERVAL_ROUNDS >= 1
+    monkeypatch.setattr(m, "_checkpoint_count", lambda: 100 + MIRROR_MIN_INTERVAL_CHECKPOINTS)
     assert m.should_mirror() is True
+
+
+def test_should_mirror_is_wall_clock_invariant(tmp_path, monkeypatch):
+    m = _make_mirror(tmp_path, monkeypatch)
+    m._state["round"] = MIRROR_EVERY_ROUNDS
+    m._state["last_mirror_at"] = "2000-01-01T00:00:00+08:00"
+    monkeypatch.setattr(m, "_checkpoint_count", lambda: 10)
+    assert m.should_mirror() is True
+    m._state["round"] = MIRROR_MIN_INTERVAL_ROUNDS - 1
+    m._state["last_mirror_at"] = "2099-01-01T00:00:00+08:00"
+    assert m.should_mirror() is False
 
 
 def test_mirror_generates_report_and_archives(tmp_path, monkeypatch):
     m = _make_mirror(tmp_path, monkeypatch)
     m._state["round"] = 10
+    monkeypatch.setattr(m, "_checkpoint_count", lambda: 77)
     report = m.mirror()
     assert report["round"] == 10
     assert "自照镜" in report
     assert m._state["last_mirror_round"] == 10
+    assert m._state["last_mirror_checkpoint"] == 77
     assert len(m._state["reports"]) == 1
+
+
+def test_light_mirror_cooldown_uses_rounds(tmp_path, monkeypatch):
+    m = _make_mirror(tmp_path, monkeypatch)
+    monkeypatch.setattr(m, "_checkpoint_count", lambda: 77)
+    m._state["round"] = 10
+    m.mirror(emergency=True, light=True)
+    assert m._state["last_light_mirror_round"] == 10
+    m._state["round"] = 11
+    assert m._light_cooldown_ok() is False
+    m._state["last_light_mirror_at"] = "2099-01-01T00:00:00+08:00"
+    assert m._light_cooldown_ok() is False
+    m._state["round"] = 13
+    assert m._light_cooldown_ok() is True
 
 
 def test_direction_calibration_conservative(tmp_path, monkeypatch):
@@ -113,8 +169,12 @@ def test_mirror_archives_direction_signal(tmp_path, monkeypatch):
     _di = types.ModuleType("shalou.diegin_integration")
     _di.memory_archive = lambda space, text, *a, **k: calls.append((space, text))
     _mod.diegin_integration = _di
-    sys.modules["shalou"] = _mod
-    sys.modules["shalou.diegin_integration"] = _di
+    monkeypatch.setitem(sys.modules, "shalou", _mod)
+    monkeypatch.setitem(
+        sys.modules,
+        "shalou.diegin_integration",
+        _di,
+    )
     m = _make_mirror(tmp_path, monkeypatch)
     m._state["round"] = 10
     # [2026-09-13] 注入口径与数据源解耦：staging 池读真实规则库（不可控），

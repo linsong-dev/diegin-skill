@@ -18,6 +18,17 @@ function Add-NoBOMLog {
                 Move-Item $Path $arc -Force
             }
         }
+        # [v1.3.1 S3-07] 审计行前缀（trace 行 seq=- ，不分配全局 event_seq）。
+        if ($Message -notmatch '\[round=') {
+            $__rd = 0
+            try {
+                if (Get-Command Get-DgenRoundLazy -ErrorAction SilentlyContinue) { $__rd = Get-DgenRoundLazy } else {
+                    $__smf = Join-Path (Split-Path (Split-Path $Path -Parent) -Parent) "state\self_mirror.json"
+                    if (Test-Path $__smf) { $__rd = [int](([System.IO.File]::ReadAllText($__smf, $script:utf8NoBOM) | ConvertFrom-Json).round) }
+                }
+            } catch {}
+            $Message = "[round=$__rd seq=-] " + $Message
+        }
         [System.IO.File]::AppendAllText($Path,"$ts $Message`r`n",$script:utf8NoBOM)
     } finally {
         $mtx.ReleaseMutex()
@@ -86,6 +97,31 @@ function Test-BinaryPart {
     try { return $binaryTypes -contains $Part.type } catch { return $false }
 }
 
+# [ACC-OPS-030 2026-09-20] 递归清理：compacted 载荷的历史快照（guardian_history /
+#   replacement_history / retained_context）会把原始消息整段吞进来 —— 其中的二进制 part 属同一类残留，
+#   却既不在 payload.content 也不在 function_call_output 两个已知面上 ⇒ 图片清理长期 clean_noop、
+#   自检 no_image_residue 常红，且恢复该会话时会把 base64 回放给模型（unknown variant image_url 触发路径）。
+function Clear-BinaryDeep {
+    param($Node)
+    if ($null -eq $Node) { return @{ node = $Node; changed = $false } }
+    if ($Node -is [string]) { return @{ node = $Node; changed = $false } }
+    if (Test-BinaryPart $Node) { return @{ node = [pscustomobject]@{ type='text'; text=$placeholder }; changed = $true } }
+    if ($Node -is [System.Array]) {
+        $out = @(); $changed = $false
+        foreach ($it in $Node) {
+            $r = Clear-BinaryDeep -Node $it
+            if ($r.changed) { $changed = $true }
+            $out += $r.node
+        }
+        return @{ node = $out; changed = $changed }
+    }
+    $changed = $false
+    foreach ($p in @($Node.PSObject.Properties)) {
+        $r = Clear-BinaryDeep -Node $p.Value
+        if ($r.changed) { $p.Value = $r.node; $changed = $true }
+    }
+    return @{ node = $Node; changed = $changed }
+}
 $totalCleaned = 0
 $failures = @()
 
@@ -144,6 +180,18 @@ foreach ($sessionFile in $allSessions) {
                 }
             }
             if ($contentDirty) { $payload.content = $newContent; $dirty = $true }
+        }
+
+        # 3) 历史快照（compacted 载荷）：guardian_history / replacement_history / retained_context
+        #    [ACC-OPS-030 2026-09-20] 仅当本行确实带二进制标记时才深扫，避免对全量行做深遍历
+        $lineMarker = $false
+        foreach ($t in $binaryTypes) { if ($line.Contains('"' + $t + '"')) { $lineMarker = $true; break } }
+        if ($lineMarker) {
+            foreach ($k in @('guardian_history','replacement_history','retained_context')) {
+                if ($null -eq $payload.$k) { continue }
+                $rk = Clear-BinaryDeep -Node $payload.$k
+                if ($rk.changed) { $payload.$k = $rk.node; $dirty = $true }
+            }
         }
 
         if ($dirty) {

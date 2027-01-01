@@ -89,12 +89,12 @@ def test_chain_strike_to_three_strikes_escalation(nine_env):
     fatal = tr._load_json_safe(tr._fatal_errors_path(), {})
     assert "chain_escalation_error" in fatal
     assert fatal["chain_escalation_error"].get("permanent") is True
-    # 升级三步③：人工介入 + 24h 截止
+    # 升级三步③：人工介入常驻待办（不设墙钟截止）
     esc = tr._load_json_safe(tr._human_escalation_path(), {})
     assert "chain_escalation_error" in esc
     assert esc["chain_escalation_error"].get("status") == "awaiting_human"
     # 第3章章级入口：达到3次后不再累加（封顶）
-    r = tr.record_self_error("chain_escalation_error", "再犯一次")
+    r = tr.record_self_error("chain_escalation_error", "测试错误详情")
     assert r.get("action") == "capped_at_3"
 
 
@@ -107,7 +107,7 @@ def test_chapter3_entry_no_error_noop(nine_env):
 
 
 def test_chapter3_entry_three_strikes_escalate(nine_env):
-    """第3章章级入口：3 次错误完整升级三步（①fatal ②人工介入 ③锁止可查）"""
+    """第3章章级入口：3 次错误完整升级三步（①fatal ②人工介入 ③常驻待办可查）"""
     tr = nine_env["tracker"]
     for _ in range(3):
         tr.record_self_error("chapter3_entry_err", "详情")
@@ -115,7 +115,7 @@ def test_chapter3_entry_three_strikes_escalate(nine_env):
     esc = tr._load_json_safe(tr._human_escalation_path(), {})
     assert fatal["chapter3_entry_err"].get("permanent") is True
     assert esc["chapter3_entry_err"].get("status") == "awaiting_human"
-    assert "静默锁止" in esc["chapter3_entry_err"].get("escalation_report", "")
+    assert "不设时窗" in esc["chapter3_entry_err"].get("escalation_report", "")
 
 
 # ───────────── 关联链 3：7恒常门 → 8止观 → 9自照镜 ─────────────
@@ -187,8 +187,8 @@ def test_full_nine_chapter_chain(nine_env):
         decision_logic="按迭进修改循环执行并回归验证", confidence=5.0, triggered_count=3))
     # 2守三 + 3一二不过三：错误与升级
     tr.record_self_error("full_chain_err", "链路错误")
-    tr.record_self_error("full_chain_err", "链路错误2")
-    tr.record_self_error("full_chain_err", "链路错误3")
+    tr.record_self_error("full_chain_err", "链路错误")
+    tr.record_self_error("full_chain_err", "链路错误")
     assert tr._load_strikes_db()["full_chain_err"]["count"] == 3
     assert "full_chain_err" in tr._load_json_safe(tr._fatal_errors_path(), {})
     # 4举一反三：泛化 staging（第3次错误已触发守三复盘/攻七强化，staging 池含多个候选）

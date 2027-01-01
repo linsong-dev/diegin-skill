@@ -33,16 +33,9 @@ function Write-DgenHookResponse {
         $hso.permissionDecision = "deny"
         $hso.permissionDecisionReason = $Reason
     }
-    # [致命回归修复 2026-09-13 · 孤儿工具调用] PreToolUse 的 additionalContext 会被平台插成一条
-    # developer 消息，且落在 function_call 与其 function_call_output **之间**；上游 Responses API
-    # 据此判定「No tool output found for tool call ...」返回 400，整轮中断。
-    # 实测：当日 21 次（10:02-10:32，钩子启用期内），关闭钩子后归零。
-    # 铁证（KeySync logs.db 失败请求条目序）：call -> developer(迭进注入) -> output；
-    # 同期成功请求均为 call/output 紧邻。
-    # ⇒ PreToolUse 一律不再输出 additionalContext；阻断不受影响（仍走 permissionDecision=deny
-    #   + permissionDecisionReason）。若日后需恢复「动手那一刻可见」的注入，请改挂
-    #   UserPromptSubmit（pre_reply），该通道天然不夹在 call/output 之间。
-    # if ($ctx) { $hso.additionalContext = $ctx }   # 2026-09-13 停用，勿直接启用
+    # [运行边界] PreToolUse additionalContext 固定禁用。
+    # 2026-09-13 实测该位置夹在 function_call 与 output 之间会触发上游 400；
+    # 运行上下文只保留在本地审计/消息缓冲，不得写入 hookSpecificOutput。
     $obj = [ordered]@{ hookSpecificOutput = $hso }
     try {
         [Console]::Out.Write(($obj | ConvertTo-Json -Compress -Depth 6))
@@ -76,6 +69,20 @@ function Write-AtomicFile {
     if ([System.IO.File]::Exists($tmp)) { [System.IO.File]::Delete($tmp) }
 }
 
+function Read-ThrottledCounter {
+    param([string]$Path)
+    $value = 0
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) { return 0 }
+        $raw = [System.IO.File]::ReadAllText($Path, $script:utf8NoBOM).Trim()
+        if (-not $raw) { return 0 }
+        if (-not [int]::TryParse($raw, [ref]$value)) { return 0 }
+        return [Math]::Max(0, $value)
+    } catch {
+        return 0
+    }
+}
+
 function Add-NoBOMLog {
     param([string]$Path,[string]$Message)
     $ts=Get-Date -Format "yyyy-MM-dd HH:mm:ss.fff"
@@ -93,6 +100,17 @@ function Add-NoBOMLog {
                 if(Test-Path $arc){Remove-Item $arc -Force}
                 Move-Item $Path $arc -Force
             }
+        }
+        # [v1.3.1 S3-07] 审计行前缀（trace 行 seq=- ，不分配全局 event_seq）。
+        if ($Message -notmatch '\[round=') {
+            $__rd = 0
+            try {
+                if (Get-Command Get-DgenRoundLazy -ErrorAction SilentlyContinue) { $__rd = Get-DgenRoundLazy } else {
+                    $__smf = Join-Path (Split-Path (Split-Path $Path -Parent) -Parent) "state\self_mirror.json"
+                    if (Test-Path $__smf) { $__rd = [int](([System.IO.File]::ReadAllText($__smf, $script:utf8NoBOM) | ConvertFrom-Json).round) }
+                }
+            } catch {}
+            $Message = "[round=$__rd seq=-] " + $Message
         }
         [System.IO.File]::AppendAllText($Path,"$ts $Message`r`n",$script:utf8NoBOM)
     } finally {
@@ -139,6 +157,31 @@ function Write-DGENContextAndExit {
     exit $ExitCode
 }
 
+# [ACC-OPS-056 2026-09-25] 规则数**共享快照**：修「RULES: ?」遥测盲区。
+#   病根：$activeRules 只在**慢路径**的一次 health 调用里填值（pre_tool:698 / post_tool:565），
+#   而快路径（FASTPATH reuse）只回放 matched_count ⇒ dgen_status.txt 长期写「RULES: ?」
+#   —— 状态文件是 AI 判断「当前有几条规则在管」的唯一入口，写 ? 等于该遥测不存在。
+#   修法：谁学到真值谁写快照；读不到时**先读快照**，仍无才退回 health 调用（最贵，放最后）。
+#   注意：快照只是**遥测缓存**，不参与任何裁决（裁决真源仍是规则库）。
+function Write-RulesSnapshot {
+    param([string]$Rules,[string]$Source)
+    try {
+        if ([string]::IsNullOrEmpty($Rules) -or $Rules -eq "?") { return }
+        $sf = Join-Path $script:stateDir "dgen_rules_snapshot.json"
+        $rec = @{active_rules=[string]$Rules; ts=(Get-Date -Format "o"); source=$Source} | ConvertTo-Json -Compress
+        [System.IO.File]::WriteAllText($sf, $rec, $script:utf8NoBOM)
+    } catch {}
+}
+
+function Read-RulesSnapshot {
+    try {
+        $sf = Join-Path $script:stateDir "dgen_rules_snapshot.json"
+        if (-not (Test-Path $sf)) { return "" }
+        $r = [System.IO.File]::ReadAllText($sf, $script:utf8NoBOM) | ConvertFrom-Json
+        if ($r -and $r.active_rules) { return [string]$r.active_rules }
+    } catch {}
+    return ""
+}
 function Write-DGENStatusFile {
     param([string]$Status,[string]$Rules,[string]$Decision,[string]$Matched)
     try {
@@ -170,6 +213,171 @@ $enginePy = Join-Path $g_pr "engine\call_diegin.py"
 $stateDir = Join-Path $g_pr "var\state"
 $gateFile = Join-Path $g_pr "var/state/dgen_last_reply.json"
 $markerFile = Join-Path $g_pr "var\state\dgen_marker_pending.json"
+
+# ============================================================
+# [v1.3.1 S1-02/S1-05] 只读/审计通道豁免 + 结构化事件
+#   病根（2026-10-15 全量状态提取实测）：本钩子把只读审计命令（sqlite3 mode=ro、
+#   Get-Content 读日志、rg 扫描）的退出码也当失败计数 ⇒ command_failure 累积 ⇒
+#   三错锁把审计通道自己锁死（提取期间三次锁死，只能由人从系统外解开）。
+#   现做法：读 var/state/readonly_exempt.json（单一真源）判定豁免；命中者：
+#     ① override 硬阻断（二级/三级）放行 ② post_tool / 引擎侧不计 strike。
+#   截断线：DGEN 规则门（rule 库对破坏性操作的拦截）一行未动；豁免不静默（留痕+事件）。
+# ============================================================
+$script:DGEN_READONLY_FALLBACK = @(
+    'sqlite3(?:\.exe)?[^\r\n]{0,400}mode=ro'
+        ('(?:^|[\s;&|()=])(?:cat|type|dir|ls)(?:\.exe)?' +
+         '(?:\s|$)')
+        ('(?:^|[\s;&|()=])(?:grep|rg|findstr|where)(?:\.exe)?' +
+         '(?:\s|$)')
+    '(?:^|[\s;&|()=])Get-(?:Item|ChildItem|Content|FileHash)(?:\s|$)'
+)
+$script:DGEN_READONLY_DENY = @(
+    '(?:^|[\s;&|()=])(?:Set|Add|Clear|Remove|Move|Copy|Rename)-[A-Za-z]'
+    'WriteAll(?:Text|Bytes|Lines)'
+    '(?:^|[^>|])(?:>>|>)(?!&)'
+)
+function Test-DieginReadonlyExempt {
+    param([string]$Cmd)
+    if (-not $Cmd) { return "" }
+    $any = @(); $none = @()
+    try {
+        $rxPath = Join-Path $script:stateDir "readonly_exempt.json"
+        if (Test-Path $rxPath) {
+            $rx = [System.IO.File]::ReadAllText($rxPath, $script:utf8NoBOM) | ConvertFrom-Json
+            if ($rx) {
+                if ($rx.match_any)  { $any  = @($rx.match_any) }
+                if ($rx.match_none) { $none = @($rx.match_none) }
+            }
+        }
+    } catch {}
+    if ($any.Count -eq 0) { $any = $script:DGEN_READONLY_FALLBACK; $none = $script:DGEN_READONLY_DENY }
+    $hit = ""
+    foreach ($p in $any) { try { if ($Cmd -match $p) { $hit = [string]$p; break } } catch {} }
+    if (-not $hit) { return "" }
+    foreach ($p in $none) { try { if ($Cmd -match $p) { return "" } } catch {} }
+    return $hit
+}
+
+# 协作工具在 Codex 载荷中会呈现为 collaborationlist_agents 这类紧凑名称。
+# sync.ps1 部署到运行版后，PreTool 与 PostTool 共用同一归类口径。
+$script:DGEN_COORDINATION_READONLY_ACTIONS = @("list_agents", "wait_agent")
+function Get-DieginCoordinationAction {
+    param([string]$ToolName)
+    $normalized = ([string]$ToolName).Trim().ToLowerInvariant()
+    if (-not $normalized) { return "" }
+    $normalized = $normalized -replace '[^a-z0-9_]+', '_'
+    $marker = "collaboration"
+    $idx = $normalized.LastIndexOf($marker)
+    if ($idx -lt 0) { return "" }
+    $action = $normalized.Substring($idx + $marker.Length).Trim('_')
+    if (-not $action) { return "collaboration" }
+    return $action
+}
+function Test-DieginCoordinationReadonly {
+    param([string]$ToolName)
+    $action = Get-DieginCoordinationAction $ToolName
+    return ($action -and ($script:DGEN_COORDINATION_READONLY_ACTIONS -contains $action))
+}
+function Test-DieginExternalAuditMode {
+    param([string]$SessionId)
+    if (-not $SessionId) { return $false }
+    try {
+        $p = Join-Path $script:stateDir "external_audit_mode.json"
+        if (-not (Test-Path $p)) { return $false }
+        $doc = [System.IO.File]::ReadAllText($p, $script:utf8NoBOM) | ConvertFrom-Json
+        if (-not $doc.active) { return $false }
+        if ([string]$doc.session_id -ne [string]$SessionId) { return $false }
+        $expires = [datetime]::Parse([string]$doc.expires_at)
+        if ($expires -le (Get-Date)) { return $false }
+        $gate = Join-Path $g_pr "engine\diegin_gate.py"
+        if (-not (Test-Path -LiteralPath $gate)) { return $false }
+        $statusRaw = [string](& $pythonExe $gate audit-status --session-id $SessionId 2>&1)
+        if ([string]::IsNullOrWhiteSpace($statusRaw)) { return $false }
+        $status = $statusRaw | ConvertFrom-Json
+        return [bool]$status.active -and [bool]$status.target_match
+    } catch {
+        return $false
+    }
+}
+function Test-DieginExternalAuditProbe {
+    param([string]$ToolName, [string]$Cmd)
+    if (Test-DieginCoordinationReadonly $ToolName) { return $true }
+    if (-not $Cmd) { return $false }
+    foreach ($p in $script:DGEN_READONLY_DENY) {
+        try { if ($Cmd -match $p) { return $false } } catch {}
+    }
+    if (Test-DieginReadonlyExempt $Cmd) { return $true }
+    $probePatterns = @(
+        '(?i)(?:^|[\s;&|()"''=])(?:git(?:\.exe)?\s+(?:status|diff|show|log|rev-parse))(?:\s|$)',
+        '(?i)(?:^|[\s;&|()"''=])(?:python|py)(?:\.exe)?\s+-m\s+pytest(?:\s|$)',
+        '(?i)(?:^|[\s;&|()"''=])(?:pytest|py\.test)(?:\.exe)?(?:\s|$)',
+        '(?i)diegin_gate\.py(?:\s|["''])+(?:fingerprint|g[1-6]|all|audit-begin|audit-end|audit-status)(?:\s|$)',
+        '(?i)diegin_self_check\.py(?:\s|["'']|$)',
+        '(?i)diegin_doc_truth\.ps1(?:\s|["'']|$)',
+        '(?i)engine[\\/]+test_all\.py(?:\s|["'']|$)',
+        '(?i)sync(?:\.ps1|_shalou\.ps1).*?\b(?:check|self-test)\b',
+        '(?i)diegin_state_cleanup\.py(?![^\r\n]*--apply)(?:\s|["'']|$)',
+        '(?i)dgen-hook-verify\.ps1(?:\s|["'']|$)',
+        '(?i)better-harness\.mjs.*?\bevidence-bundle\b',
+        '(?i)(?:^|[\s;&|()"''=])(?:Get|Resolve|Select)-[A-Za-z]+(?:\s|$)'
+    )
+    foreach ($p in $probePatterns) {
+        try { if ($Cmd -match $p) { return $true } } catch {}
+    }
+    return $false
+}
+
+function Get-DgenRoundLazy {
+    if ($null -ne $script:DGEN_ROUND_CACHE) { return $script:DGEN_ROUND_CACHE }
+    $script:DGEN_ROUND_CACHE = 0
+    try {
+        $smf = Join-Path $script:stateDir "self_mirror.json"
+        if (Test-Path $smf) {
+            $smj = [System.IO.File]::ReadAllText($smf, $script:utf8NoBOM) | ConvertFrom-Json
+            if ($smj -and $smj.round) { $script:DGEN_ROUND_CACHE = [int]$smj.round }
+        }
+    } catch {}
+    return $script:DGEN_ROUND_CACHE
+}
+function Add-DgenEvent {
+    param([string]$EventType, [string]$Source, [string]$Target, [string]$Severity = "info", [hashtable]$Extra = @{})
+    try {
+        $evDir = Join-Path $script:g_pr "var\logs"
+        if (-not (Test-Path $evDir)) { New-Item -ItemType Directory -Path $evDir -Force | Out-Null }
+        $evPath = Join-Path $evDir "dgen_events.jsonl"
+        $rec = [ordered]@{
+            round_id        = (Get-DgenRoundLazy)
+            event_seq       = $null
+            event_seq_state = "pending_S3"
+            event_type      = $EventType
+            source          = $Source
+            target          = $Target
+            user_visible    = $true
+            severity        = $Severity
+            ts              = (Get-Date -Format "o")
+            detail          = $Extra
+        }
+        # [v1.3.1 S3-02/S3-04] 走引擎取号：event_seq 全局单调 + 幂等键 id=audit_{event_seq} + §4.4 全字段。
+        $__ok = $false
+        try {
+            if ($pythonExe -and (Test-Path $pythonExe)) {
+                $__cli = Join-Path $script:g_pr "engine\audit_cli.py"
+                if (Test-Path $__cli) {
+                    $__pay = @{ event_type = $EventType; source = $Source; target = $Target;
+                                severity = $Severity; extra = @{ detail = $Extra } } |
+                             ConvertTo-Json -Compress -Depth 8
+                    $__b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($__pay))
+                    $__out = & $pythonExe $__cli emit-b64 $__b64 2>$null
+                    if ($__out -match '"ack"\s*:\s*true') { $__ok = $true }
+                }
+            }
+        } catch {}
+        if (-not $__ok) {
+            # 回落：审计写失败不阻塞当前轮（命名空间约定）；event_seq 留待 backfill 补号。
+            [System.IO.File]::AppendAllText($evPath, (($rec | ConvertTo-Json -Compress -Depth 6) + "`n"), $script:utf8NoBOM)
+        }
+    } catch {}
+}
 
 Add-NoBOMLog -Path $auditLog -Message "$time [HOOK:PreToolUse] FIRED"
  
@@ -209,8 +417,48 @@ function Test-DieginOverride {
                 })
                 if ($entries.Count -eq 0 -and @($data).Count -gt 0) {
                     try {
-                        [System.IO.File]::WriteAllText($overridesPath, (@() | ConvertTo-Json -Compress), $script:utf8NoBOM)
+                        [System.IO.File]::WriteAllText($overridesPath, "[]", $script:utf8NoBOM)
                         Add-NoBOMLog -Path $auditLog -Message "$time [HOOK:OVERRIDE] CLEANED all_verified"
+                    } catch {}
+                    # [ACC-OPS-045 2026-09-24] 闸门清空时把「熔断留痕」一起收口。
+                    #   病根：dgen_circuit_breaker.json 只在升级时被写(open)，**从没人关**，
+                    #   于是闸门早解除了，文件里还留着 circuit=open/escalated=true ⇒ 谁读它都会
+                    #   以为"还锁着"（本仓纪律：不留假状态；与 ACC-OPS-040「不许长期声明仍在阻断」同族）。
+                    #   本文件不是闸门(pre_tool 不读它)，故此处只做**状态对齐**，不改任何判定。
+                    try {
+                        $cbPath = Join-Path $script:stateDir "dgen_circuit_breaker.json"
+                        if (Test-Path $cbPath) {
+                            $cb = Get-Content $cbPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                            $circuitClosedNow = $false
+                            if ($cb -and $cb.circuit -eq "open") {
+                                $cb.circuit = "closed"
+                                $cb | Add-Member -NotePropertyName closed_at -NotePropertyValue (Get-Date -Format "o") -Force
+                                $cb | Add-Member -NotePropertyName closed_reason -NotePropertyValue "override 已清空(对应错误类型 fix_status=verified)" -Force
+                                $cb | Add-Member -NotePropertyName enforced_by -NotePropertyValue "(none) 已收口" -Force
+                                Write-AtomicFile -Path $cbPath -Content ($cb | ConvertTo-Json -Depth 6)
+                                Add-NoBOMLog -Path $auditLog -Message "$time [HOOK:OVERRIDE] CIRCUIT-CLOSED type=$($cb.error_type)"
+                            }
+                            $circuitClosedNow = [bool]($cb -and (
+                                [string]$cb.circuit -eq "closed" -or [string]$cb.closed_at
+                            ))
+                            # 自动收口也必须复位配套声明，避免 breaker=closed 而 mode 仍显示 audit。
+                            # 同时覆盖已有残留：只要看到的断路器已关闭，下一轮就把模式拉回 enforce。
+                            if ($circuitClosedNow) {
+                                $modePath = Join-Path $script:stateDir "dgen_enforcement_mode.json"
+                                if (Test-Path $modePath) {
+                                    $modeState = Get-Content $modePath -Raw -Encoding UTF8 | ConvertFrom-Json
+                                    if ($modeState -and [string]$modeState.mode -ne "enforce") {
+                                        $modeState | Add-Member -NotePropertyName previous_mode -NotePropertyValue ([string]$modeState.mode) -Force
+                                        $modeState | Add-Member -NotePropertyName mode -NotePropertyValue "enforce" -Force
+                                        $modeState | Add-Member -NotePropertyName reason -NotePropertyValue "熔断已关闭，模式声明同步复位为 enforce" -Force
+                                        $modeState | Add-Member -NotePropertyName reset_at -NotePropertyValue (Get-Date -Format "o") -Force
+                                        $modeState | Add-Member -NotePropertyName reset_by -NotePropertyValue "circuit_auto_close" -Force
+                                        Write-AtomicFile -Path $modePath -Content ($modeState | ConvertTo-Json -Depth 6)
+                                        Add-NoBOMLog -Path $auditLog -Message "$time [HOOK:OVERRIDE] MODE-RESET previous=$($modeState.previous_mode) current=enforce"
+                                    }
+                                }
+                            }
+                        }
                     } catch {}
                 }
             } elseif ($data -is [pscustomobject]) { $entries = @($data) }
@@ -219,7 +467,7 @@ function Test-DieginOverride {
     # 自愈：全部过期则自动清空归档
     if ($cleaned) {
         try {
-            $emptyJson = @() | ConvertTo-Json -Compress
+            $emptyJson = "[]"
             [System.IO.File]::WriteAllText($overridesPath, $emptyJson, $script:utf8NoBOM)
         } catch {}
     }
@@ -234,6 +482,19 @@ function Test-DieginOverride {
                         if ($age -gt $overrideTTL) {
                             $nullJson = @{blocked_error_type="";strike_count=0;blocked_at=$null;last_detail="";decision="allow"} | ConvertTo-Json
                             [System.IO.File]::WriteAllText($legacyPath, $nullJson, $script:utf8NoBOM)
+                            return @()
+                        }
+                    } catch {}
+                }
+# [ACC-OPS-028 2026-09-19] 旧格式 dgen_override.json 缺 verified 跳过分支 => 错误修好后仍被 72h 残留阻断（实测：hooks_ps1_bom 修复后仍 deny）。
+                $verType = [string]$data.blocked_error_type
+                if ($verType) {
+                    try {
+                        $sdb = Get-Content (Join-Path $script:stateDir "strikes_db.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+                        if ($sdb.$verType -and $sdb.$verType.fix_status -eq "verified") {
+                            Add-NoBOMLog -Path $auditLog -Message "$time [HOOK:OVERRIDE] SKIP verified type=$verType (legacy)"
+                            $nullLegacy = @{blocked_error_type="";strike_count=0;blocked_at=$null;last_detail="";decision="allow"} | ConvertTo-Json
+                            [System.IO.File]::WriteAllText($legacyPath, $nullLegacy, $script:utf8NoBOM)
                             return @()
                         }
                     } catch {}
@@ -263,13 +524,91 @@ foreach ($entry in $overrideEntries) {
     }
 }
 
-if ($blockedType) {
-    Add-NoBOMLog -Path $auditLog -Message "$time [HOOK:OVERRIDE] BLOCK type=$blockedType strike=$strikeCount escalated=$escalated"
-    Write-DGENStatusFile -Status "OVERRIDE_BLOCKED" -Rules "0" -Decision "block" -Matched "0"
-    Add-DgenMessage ("[一二不过三] 阻断: 错误类型 '" + $blockedType + "' 已被系统拦截（已触发 " + $strikeCount + "次）")
-    Add-DgenMessage ("  " + $reason)
-    Write-Error ("DGEN_BLOCK|reason=" + $reason + "|rule=ai_override")
-    Write-DGENContextAndExit -ExitCode 1 -DenyReason ("[一二不过三] 错误类型 '" + $blockedType + "' 已被系统拦截（已触发 " + $strikeCount + "次）: " + $reason)
+# [ACC-OPS-027 2026-09-19] 全通道冻结只保留给「已升级」(第3次) — 对齐第三章「三犯剑落下」。
+#   第2次的硬阻断改为带命令上下文的定向判定（见下方 DGEN-BLOCK-OVERRIDE 段）。
+#   病根：此处位于读 stdin 之前，无命令上下文，原判定等于「任何 2 次 strike 即全局冻结」，
+#   连证明修复的自检/verify_fix 通道一并锁死 → 自我死锁（2026-09-19 实测：hooks_ps1_bom 2 次即锁死全部工具调用）。
+# [ACC-OPS-038 2026-09-20] 三级（已升级）也必须留钥匙。
+#   病根：全通道冻结放在**读 stdin 之前**，而修复通道豁免（下方 DGEN-BLOCK-OVERRIDE 段的 REPAIR-CHANNEL-PASS）
+#   只作用于二级 ⇒ 一次升级即锁死全部工具调用，连 diegin_self_check / verify_fix / sync.ps1 都进不去，
+#   只能由人从系统外解锁（2026-09-20 实测：command_failure 升至三级后 echo/Write-Output 均被拦）。
+#   现做法：提前读一次 stdin（只读一次，缓存给第1步复用），三级同样放行修复通道四项。
+$stdinRaw = ""
+try { $stdinRaw = [System.IO.StreamReader]::new([System.Console]::OpenStandardInput()).ReadToEnd() } catch {}
+$earlyCommand = ""
+$earlyToolName = ""
+$earlySessionId = ""
+$earlyShell = ""
+if ($stdinRaw) {
+    try {
+        $earlyInput = $stdinRaw | ConvertFrom-Json
+        if ($earlyInput.tool_name) { $earlyToolName = [string]$earlyInput.tool_name }
+        if ($earlyInput.session_id) { $earlySessionId = [string]$earlyInput.session_id }
+        elseif ($earlyInput.thread_id) { $earlySessionId = [string]$earlyInput.thread_id }
+        if ($earlyInput.tool_input -and $earlyInput.tool_input.shell) {
+            $earlyShell = [string]$earlyInput.tool_input.shell
+        }
+        if ($earlyInput.tool_input -and $earlyInput.tool_input.command) { $earlyCommand = [string]$earlyInput.tool_input.command }
+        elseif ($earlyInput.command) { $earlyCommand = [string]$earlyInput.command }
+        elseif ($earlyInput.cmd) { $earlyCommand = [string]$earlyInput.cmd }
+    } catch {}
+}
+if (
+    [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT -and
+    $earlyShell -match '^(?i:bash|sh|zsh|fish|wsl)(?:\.exe)?$'
+) {
+    $shellDeny = "[DGEN 执行器拒绝] Windows 运行环境只允许 PowerShell；bash/sh/WSL 不可作为执行器候选。请显式使用 shell=powershell。"
+    Add-NoBOMLog -Path $auditLog -Message ("$time [HOOK:EXECUTOR-DENY] requested_shell=" + $earlyShell + " tool=" + $earlyToolName)
+    Write-DGENContextAndExit -ExitCode 1 -DenyReason $shellDeny
+}
+$readonlyHit = Test-DieginReadonlyExempt $earlyCommand
+$externalAuditMode = Test-DieginExternalAuditMode $earlySessionId
+$externalAuditProbe = $externalAuditMode -and (Test-DieginExternalAuditProbe $earlyToolName $earlyCommand)
+# 协作状态查询没有 shell command，无法命中命令文本豁免；但它也只读，
+# 不能让某个会话的 Bash/命令错误桶锁死整个团队的结果回收通道。
+$coordinationReadonly = Test-DieginCoordinationReadonly $earlyToolName
+if ($externalAuditMode -and -not $externalAuditProbe) {
+    $auditDeny = "[外部只读审计] 仅允许目标未漂移的只读证据探针；当前命令不在白名单或含写入意图，已阻断。"
+    Add-NoBOMLog -Path $auditLog -Message ("$time [AUDIT-READONLY] DENY tool=" + $earlyToolName + " cmd=" + $earlyCommand)
+    Write-DGENContextAndExit -ExitCode 1 -DenyReason $auditDeny
+}
+if ($blockedType -and $escalated) {
+    $repairHitL3 = ""
+    if ($earlyCommand) {
+        foreach ($rp in @('diegin_self_check', 'verify_fix', 'sync.ps1', 'dgen-hook-verify')) {
+            if ($earlyCommand -like ('*' + $rp + '*')) { $repairHitL3 = $rp; break }
+        }
+    }
+    if (-not $externalAuditMode -and ($readonlyHit -or $coordinationReadonly)) {
+        Add-NoBOMLog -Path $auditLog -Message ("$time [HOOK:READONLY-EXEMPT] level=3 pass type=" + $blockedType + " pat=" + $(if ($readonlyHit) { $readonlyHit } else { "coordination:" + $earlyToolName }))
+        Add-DgenEvent -EventType "audit_readonly" -Source "governor" -Target "codex.type=audit_log" -Severity "info" -Extra @{gate="pre_tool"; level=3; blocked_type=$blockedType; pattern=$readonlyHit}
+        Add-DgenMessage ("[一二不过三] 三级阻断中(类型 " + $blockedType + ")，本次命中只读/审计豁免 -> 放行")
+    } elseif ($repairHitL3) {
+
+        Add-NoBOMLog -Path $auditLog -Message "$time [HOOK:OVERRIDE] REPAIR-CHANNEL-PASS level=3 type=$blockedType hit=$repairHitL3"
+        Add-DgenMessage ("[一二不过三] 三级阻断中(类型 " + $blockedType + ")，本次为修复验证通道 -> 放行")
+    } else {
+        Add-NoBOMLog -Path $auditLog -Message "$time [HOOK:OVERRIDE] BLOCK type=$blockedType strike=$strikeCount escalated=$escalated"
+        Write-DGENStatusFile -Status "OVERRIDE_BLOCKED" -Rules "0" -Decision "block" -Matched "0"
+        # [ACC-OPS-045 2026-09-24] 阻断理由必须**自带钥匙**。
+        #   病根：修复通道其实一直是放行的（上面 REPAIR-CHANNEL-PASS），但那句提示只写进
+        #   Add-DgenMessage —— 旧版 PreToolUse 的 additionalContext 曾被停用，
+        #   于是它**送不到模型/人眼前**；PreToolUse additionalContext 固定禁用，
+        #   因此 DenyReason 必须自带钥匙，避免输出通道退化。
+        #   实测后果（本轮）：deny 文案只说「已被拦截」，被拦者据此判定"只能人工解锁"，
+        #   而系统里本来就有的解锁路径谁也不知道 ⇒ 一次误升级 = 看起来像全锁死。
+        #   现在把钥匙与解锁判据一起写进 DenyReason（这才是真正可见的那条通道）。
+        # 注意：本串是 PS 双引号串，反引号是转义符 —— `v 会被吃成竖tab（实测把 verify_fix 印成
+        # "erify_fix"）。命令名一律不加反引号，或写成双反引号。
+        $repairHint = "[可自救] 修复通道仍放行: diegin_self_check / verify_fix / sync.ps1 / dgen-hook-verify; " +
+                      "跑通修复后执行 verify_fix " + $blockedType + " true 把 fix_status 置为 verified, " +
+                      "本钩子会据此自动放行该 override（无需人工改文件）"
+        Add-DgenMessage ("[一二不过三] 阻断: 错误类型 '" + $blockedType + "' 已被系统拦截（已触发 " + $strikeCount + "次）")
+        Add-DgenMessage ("  " + $reason)
+        Add-DgenMessage ("  " + $repairHint)
+        Write-Error ("DGEN_BLOCK|reason=" + $reason + "|rule=ai_override")
+        Write-DGENContextAndExit -ExitCode 1 -DenyReason ("[一二不过三] 错误类型 '" + $blockedType + "' 已被系统拦截（已触发 " + $strikeCount + "次）: " + $reason + "  ｜ " + $repairHint)
+    }
 }
 
 # ============================================================
@@ -279,7 +618,8 @@ $toolName = "unknown"
 $command = ""
 $sessionId = ""
 try {
-    $stdin = [System.IO.StreamReader]::new([System.Console]::OpenStandardInput()).ReadToEnd()
+    $stdin = $stdinRaw   # [ACC-OPS-038] 复用上方提前读取的原始 stdin（stdin 只能读一次）
+    if (-not $stdin) { $stdin = [System.IO.StreamReader]::new([System.Console]::OpenStandardInput()).ReadToEnd() }
     if ($stdin) {
         $hookInput = $stdin | ConvertFrom-Json
         $toolName = $hookInput.tool_name
@@ -406,9 +746,45 @@ foreach ($entry in $overrideEntries) {
         Add-NoBOMLog -Path $auditLog -Message "$time [HOOK:DGEN-BLOCK-OVERRIDE] type=$bt strike=$($entry.strike_count) escalated=$($entry.escalated)"
     }
 }
-if ($blockedType) {
+# [ACC-OPS-027 2026-09-19] 修复通道豁免：阻断不得锁死「能证明修复」的路径。
+#   豁免面 = 自检 / 改毕验 / 同步 / 钩子体检 四个既有工具，命令串精确命中才放行，其余照常阻断。
+$repairHit = ""
+if ($command) {
+    foreach ($rp in @('diegin_self_check', 'verify_fix', 'sync.ps1', 'dgen-hook-verify')) {
+        if ($command -like ('*' + $rp + '*')) { $repairHit = $rp; break }
+    }
+}
+$readonlyHit2 = Test-DieginReadonlyExempt $command
+$externalAuditMode = Test-DieginExternalAuditMode $(if ($sessionId) { $sessionId } else { $earlySessionId })
+$externalAuditProbe = $externalAuditMode -and (Test-DieginExternalAuditProbe $toolName $command)
+$coordinationReadonly2 = Test-DieginCoordinationReadonly $toolName
+if ($externalAuditMode -and -not $externalAuditProbe) {
+    $auditDeny = "[外部只读审计] 仅允许目标未漂移的只读证据探针；当前命令不在白名单或含写入意图，已阻断。"
+    Add-NoBOMLog -Path $auditLog -Message ("$time [AUDIT-READONLY] DENY tool=" + $toolName + " cmd=" + $command)
+    Write-DGENContextAndExit -ExitCode 1 -DenyReason $auditDeny
+}
+$engineBlockedType = if (-not $externalAuditMode -and ($readonlyHit2 -or $coordinationReadonly2)) { "" } else { $blockedType }
+if ($blockedType -and -not $externalAuditMode -and ($readonlyHit2 -or $coordinationReadonly2)) {
+    $exemptPattern = $readonlyHit2
+    Add-NoBOMLog -Path $auditLog -Message ("$time [HOOK:READONLY-EXEMPT] level=2 pass type=" + $blockedType + " pat=" + $exemptPattern)
+    Add-DgenEvent -EventType "audit_readonly" -Source "governor" -Target "codex.type=audit_log" -Severity "info" -Extra @{gate="pre_tool"; level=2; blocked_type=$blockedType; pattern=$exemptPattern}
+    Add-DgenMessage ("[一二不过三] 阻断中(类型 " + $blockedType + ")，本次命中只读/审计豁免 -> 放行")
+} elseif ($blockedType -and $repairHit) {
+
+    Add-NoBOMLog -Path $auditLog -Message "$time [HOOK:OVERRIDE] REPAIR-CHANNEL-PASS type=$blockedType hit=$repairHit"
+    Add-DgenMessage ("[一二不过三] 阻断中(类型 " + $blockedType + " · 已触发 " + $overrideEntries[0].strike_count + " 次)，本次为修复验证通道 -> 放行")
+} elseif ($blockedType) {
+    # [ACC-OPS-042 2026-09-22] 二级阻断原先只报「已阻断」，不报「怎么解」——
+    #   修复通道（verify_fix 等四项）其实一直放行，但只有三级阻断的文案写了它，
+    #   于是二级阻断对 AI 而言是"没有出口的墙"（实测 2026-09-22：11:11 起全部工具被拦，
+    #   只能由人从系统外关闭钩子）。现补齐与三级同款的解锁指引。
+    Write-DGENStatusFile -Status "OVERRIDE_BLOCKED" -Rules "0" -Decision "block" -Matched "0"
+    Add-DgenMessage ("[一二不过三] 阻断: 错误类型 '" + $blockedType + "' 已被系统拦截（已触发 " + $overrideEntries[0].strike_count + " 次）")
+    Add-DgenMessage ("  " + $overrideEntries[0].reason)
+    Add-DgenMessage ("  （修复通道 diegin_self_check / verify_fix / sync.ps1 / dgen-hook-verify 仍放行）")
+    Add-DgenMessage ("  解锁: python engine/call_diegin.py verify_fix " + $blockedType + " true <证据>")
     Write-Error ("DGEN_BLOCK|reason=" + $overrideEntries[0].reason + "|rule=ai_override")
-    Write-DGENContextAndExit -ExitCode 1 -DenyReason ("[一二不过三·override] " + $overrideEntries[0].reason)
+    Write-DGENContextAndExit -ExitCode 1 -DenyReason ("[一二不过三·override] " + $overrideEntries[0].reason + "；解锁: python engine/call_diegin.py verify_fix " + $blockedType + " true <证据>（修复通道放行）")
 }
 
 # [A-1 攻七强制前置 2026-09-04] 人读交付文档(.md/.txt 写入 outputs/交付目录)的写命令必须带 A1_DELIVER_PRE 合规标记
@@ -459,8 +835,16 @@ if ($isA1Delivery) {
             if (Test-Path -LiteralPath $cand) { $healScript = $cand }
         }
         $deliverAbs = ""
-        $mPath = [regex]::Match([string]$command, '(?i)([A-Za-z]:[\\/][^\s"''<>|;)\],]*?\.(?:md|txt))')
-        if ($mPath.Success) { $deliverAbs = ($mPath.Groups[1].Value -replace '/', '\') }
+        # [A-1H-PATHPICK-2026-09-14 实测五度复发] 原实现取「命令里第一个绝对 .md/.txt」当交付件 ⇒
+        #   只要命令开头用了 %TEMP% 下的临时 .md/.txt（本机 TEMP = S:\TEMP），自愈就会把会话
+        #   outputs 联接改指到临时目录 ⇒ 之后所有 [名](outputs/x.md) 一律打不开。
+        #   现只认「父目录名为 outputs 或 交付」的绝对 .md/.txt；找不到则 SKIP（不自愈、不误伤）。
+        $mAll = [regex]::Matches([string]$command, '(?i)([A-Za-z]:[\\/][^\s"''<>|;)\],]*?\.(?:md|txt))')
+        foreach ($mm in $mAll) {
+            $candAbs = ($mm.Groups[1].Value -replace '/', '\')
+            $candPar = Split-Path -Parent $candAbs
+            if ($candPar -and ((Split-Path -Leaf $candPar) -match '(?i)^(outputs|交付)$')) { $deliverAbs = $candAbs; break }
+        }
         if (-not $deliverAbs) {
             Add-NoBOMLog -Path $auditLog -Message "$time [HOOK:A1-HEAL] SKIP no_abs_path cwd=$wsRoot"
         } elseif (-not $healScript -or -not (Test-Path -LiteralPath $healScript)) {
@@ -471,7 +855,10 @@ if ($isA1Delivery) {
                 Add-NoBOMLog -Path $auditLog -Message "$time [HOOK:A1-HEAL] SKIP dir_missing dir=$deliverDirAbs"
             } else {
                 $underCwd = $deliverAbs.ToLower().StartsWith(($wsRoot.TrimEnd('\') + '\').ToLower())
-                $healOut = & powershell -NoProfile -ExecutionPolicy Bypass -File $healScript -DeliveryDir $deliverDirAbs -WorkspaceRoot $wsRoot 2>&1
+                # [A-1H 加固 2026-09-14] 必须带 -ProbeFile = 本次要交付的那个文件。
+                #   原调用不带探针 ⇒ 自愈脚本只能保守「只报告不改」(exit 2) ⇒ 联接一旦被改指到任何存在的目录，
+                #   交付链永久卡死（实测四度复发）。带探针后升级为证据判定：探针穿不过现有联接即自动改指。
+                $healOut = & powershell -NoProfile -ExecutionPolicy Bypass -File $healScript -DeliveryDir $deliverDirAbs -WorkspaceRoot $wsRoot -ProbeFile $deliverAbs 2>&1
                 $healCode = $LASTEXITCODE
                 $healTxt = (($healOut | Out-String) -replace '\r?\n', ' / ').Trim()
                 Add-NoBOMLog -Path $auditLog -Message "$time [HOOK:A1-HEAL] dir=$deliverDirAbs cwd=$wsRoot under_cwd=$underCwd exit=$healCode out=$healTxt"
@@ -482,6 +869,15 @@ if ($isA1Delivery) {
                     Write-Error ("DGEN_BLOCK|reason=" + $healReason + " |rule=rule_delivery_dir_heal")
                     Write-DGENContextAndExit -ExitCode 1 -DenyReason $healReason
                 }
+                # [A-1H 记忆 2026-09-14] 记下本次「交付目录 + 会话工作区根」⇒ 下次开工(SessionStart)
+                #   主动核对并修联接，在用户点链接之前就恢复（治「上次修过又复发」）。
+                try {
+                    $linkStateFile = Join-Path $g_pr 'var\state\deliver_link.json'
+                    $linkStateDir = Split-Path $linkStateFile -Parent
+                    if (-not (Test-Path -LiteralPath $linkStateDir)) { New-Item -ItemType Directory -Path $linkStateDir -Force | Out-Null }
+                    $linkStateObj = [ordered]@{ ts=(Get-Date -Format 'o'); delivery_dir=$deliverDirAbs; workspace_root=$wsRoot; heal_exit=$healCode }
+                    Write-AtomicFile -Path $linkStateFile -Content ($linkStateObj | ConvertTo-Json -Compress)
+                } catch { }
                 if ($healTxt -match '已建立|已重建|断链') {
                     Add-DgenMessage ("🔗 [迭进] 交付环境自愈 | " + (($healTxt -split ' / ')[0]))
                 }
@@ -514,7 +910,17 @@ if ($sessionId) {
                     $fastPathUsed = $true
                     $finalDecision = "allow"
                     $finalMatched = [int]$fpv.matched_count
-                    Add-NoBOMLog -Path $auditLog -Message "$time [HOOK:PreToolUse] FASTPATH reuse matched=$finalMatched"
+                    # [ACC-OPS-056] 快路径原先只回放 matched_count ⇒ 状态文件恒写「RULES: ?」。
+                    #   现回放 winning_rule/active_rules；缓存缺则读**共享快照**（另一个钩子写的），
+                    #   仍缺才退回 health 调用（最贵，放最后）。
+                    try {
+                        $finalRule = [string]$fpv.winning_rule
+                        $activeRules = [string]$fpv.active_rules
+                    } catch {}
+                    if ([string]::IsNullOrEmpty($activeRules) -or $activeRules -eq "?") {
+                        $activeRules = Read-RulesSnapshot
+                    }
+                    Add-NoBOMLog -Path $auditLog -Message ($time + " [HOOK:PreToolUse] FASTPATH reuse matched=" + $finalMatched + " rule=" + $finalRule + " rules=" + $activeRules)
                 }
             }
         }
@@ -531,7 +937,7 @@ try {
             event="tool_pre"
             ts=(Get-Date -Format "o")
             tool=@{ name=$toolName; input=@{ command=$command } }
-            context=@{ platform="codex"; hook="PreToolUse"; blocked_error_type=$blockedType }
+            context=@{ platform="codex"; hook="PreToolUse"; blocked_error_type=$engineBlockedType }
         }
         $envJson = $dgEnv | ConvertTo-Json -Compress -Depth 5
         $checkResult = $null
@@ -558,7 +964,7 @@ try {
             # [TOKEN 治理 v3.9.12] 放行后写快速通道缓存（会话内 120 秒复用）
             if ($sessionId -and $finalDecision -eq "allow") {
                 try {
-                    $fpw = @{session_id=$sessionId; decision=$finalDecision; matched_count=$finalMatched; ts=(Get-Date -Format "o")}
+                    $fpw = @{session_id=$sessionId; decision=$finalDecision; matched_count=$finalMatched; winning_rule=$finalRule; ts=(Get-Date -Format "o")}
                     [System.IO.File]::WriteAllText($fastPathFile, ($fpw | ConvertTo-Json -Compress), $script:utf8NoBOM)
                 } catch {}
             }
@@ -579,6 +985,14 @@ try {
             
             # 读取活跃规则数
             try { $h = & $pythonExe $enginePy health 2>&1 | ConvertFrom-Json; $activeRules = $h.active_rules } catch {}
+            # [ACC-OPS-056] 学到真值即写共享快照，并回填快路径缓存（供后续 reuse 回放）
+            Write-RulesSnapshot -Rules $activeRules -Source "pre_tool"
+            try {
+                if ($sessionId -and $finalDecision -eq "allow" -and -not [string]::IsNullOrEmpty($activeRules) -and $activeRules -ne "?") {
+                    $fpw2 = @{session_id=$sessionId; decision=$finalDecision; matched_count=$finalMatched; winning_rule=$finalRule; active_rules=[string]$activeRules; ts=(Get-Date -Format "o")}
+                    [System.IO.File]::WriteAllText($fastPathFile, ($fpw2 | ConvertTo-Json -Compress), $script:utf8NoBOM)
+                }
+            } catch {}
             
             Add-NoBOMLog -Path $auditLog -Message "$time [HOOK:DGEN-ALLOW] decision=$finalDecision matched=$finalMatched"
             # v3.8 攻七强化 Q1: 建议注入（高置信度模式优先推荐采用）
@@ -673,7 +1087,9 @@ try {
 # [A1] 去伪存真：引擎故障必须显式标注 ENGINE_ERROR，不得伪装 VERIFIED
 # 放行（audit 精神·不阻断业务），但状态文件与上下文如实记录
 if ($engineError) {
-    Write-DGENStatusFile -Status "ENGINE_ERROR" -Rules "?" -Decision "unknown" -Matched "0"
+    $snapR = Read-RulesSnapshot
+    if ([string]::IsNullOrEmpty($snapR)) { $snapR = "?" }
+    Write-DGENStatusFile -Status "ENGINE_ERROR" -Rules $snapR -Decision "unknown" -Matched "0"
     $toolCtxStr = '{"ts":"' + (Get-Date -Format "o") + '","decision":"engine_error","matched_count":0,"tool_name":"' + $toolName + '","error":"engine_unavailable"}'
     try { [System.IO.File]::WriteAllText((Join-Path $stateDir "diegin_pre_tool_context.json"), $toolCtxStr, $script:utf8NoBOM) } catch {}
     Add-DgenMessage ("⚠️ [迭进] 引擎异常（预检未执行），本次放行但状态未验证")
@@ -682,10 +1098,9 @@ if ($engineError) {
 
 # [行动时刻记忆 2026-09-12] 命中规则的 action 正文必须可见（原只暴露规则 id）
 # 病根实测：91 条规则 8080 字符正文，单轮可见约 150 字符（1.86%）⇒ AI 看不到「该怎么做」，自然记不住。
-# [投递迁移 2026-09-13] 投递点已从本钩子（PreToolUse）迁至 diegin_pre_reply.ps1（UserPromptSubmit）。
-# 原因：PreToolUse 的 additionalContext 会被平台插在 function_call 与 function_call_output 之间，
-# 上游判定「No tool output found for tool call」→ 400 → 整轮中断（当日实测 21 次）。
-# 本钩子职责保留：仍计算并把行动正文写入 pre_tool_inject_cache.json（供 pre_reply 读取投递）。
+# 2026-09-13 曾因旧版平台把 PreToolUse 上下文插在 call/output 之间而迁至 UserPromptSubmit；
+# 2026-10-29 在当前 0.163 schema 复核后恢复 PreToolUse 即时投递，
+# pre_reply 仍保留同一状态文件作为回合边界兜底。
 # 去重：同一会话同一规则集只投递一次（规则集变化才再投递），避免每轮刷屏（该用则用，该省则省）。
 $injectText = ""
 $injectKey = ""
@@ -745,18 +1160,22 @@ $st = $markerStatus
 if ($st -eq "allowed") { $st = "ALLOWED" }
 elseif ($st -eq "verified") { $st = "VERIFIED" }
 elseif ($st -eq "pending") { $st = "PENDING" }
+# [ACC-OPS-056] 状态文件兜底：慢/快路径都没学到真值（首次运行、快照缺失）时再读一次共享快照
+if ([string]::IsNullOrEmpty($activeRules) -or $activeRules -eq "?") {
+    $snapF = Read-RulesSnapshot
+    if (-not [string]::IsNullOrEmpty($snapF)) { $activeRules = $snapF }
+}
 Write-DGENStatusFile -Status $st -Rules $activeRules -Decision $finalDecision -Matched $finalMatched
 # ---- Shalou 语义记忆 ----
 # [PERF-C 2026-08-20] pre_tool 裁决摘要降频：每 5 次工具调用写 1 条（原每次 1 条；审计日志已全量覆盖，Shalou 只需低频采样）
 $shalouBridge = Join-Path $g_pr "engine\shalou_bridge.py"
 if (Test-Path $shalouBridge) {
     $ptCounterFile = Join-Path $stateDir "pretool_shalou_counter.txt"
-    $ptCount = 0
-    if (Test-Path $ptCounterFile) { $ptCount = [int](Get-Content $ptCounterFile -Raw -ErrorAction SilentlyContinue) }
+    $ptCount = Read-ThrottledCounter -Path $ptCounterFile
     $ptCount++
-    [System.IO.File]::WriteAllText($ptCounterFile, "$ptCount", $script:utf8NoBOM)
+    Write-AtomicFile -Path $ptCounterFile -Content "$ptCount"
     if ($ptCount -ge 5) {
-        [System.IO.File]::WriteAllText($ptCounterFile, "0", $script:utf8NoBOM)
+        Write-AtomicFile -Path $ptCounterFile -Content "0"
         & $pythonExe $shalouBridge record pre_tool "decision=$finalDecision matched=$finalMatched status=$st" codex 2>&1 | Out-Null
     }
 }

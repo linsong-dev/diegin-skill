@@ -54,6 +54,7 @@ class ArbitrationResult:
     conflict_set: List = field(default_factory=list)
     degradation_type: str = ""
     requires_precedent: bool = False
+    decision_chain: List[Dict[str, Any]] = field(default_factory=list)
 
 
 class ConflictArbiter:
@@ -108,6 +109,15 @@ class ConflictArbiter:
                 if delta <= 0:
                     return
             setattr(r, "_mem_conf_adj", max(-P6_HARD_LIMIT, min(P6_HARD_LIMIT, prev + delta)))
+            try:
+                self._p6_adjustments.append({
+                    "rule_id": str(getattr(r, "id", "") or ""),
+                    "delta": float(delta),
+                    "memory_uid": str(hit.get("uid", "") or ""),
+                    "memory_space": str(hit.get("space", "") or ""),
+                })
+            except Exception:
+                pass
             try:
                 audit_p6(getattr(r, "id", "") or "", delta, hit, r)
             except Exception:
@@ -180,13 +190,14 @@ class ConflictArbiter:
             "display_line": line,
             "reason": result.reason,
             "winning_rule_id": getattr(result.winning_rule, 'id', None) if result.winning_rule else None,
+            "decision_chain": list(getattr(result, "decision_chain", []) or []),
         }
 
     # ──────────────────────────────────────────────────
     # 核心仲裁逻辑（对齐 AGENTS.md）
     # ──────────────────────────────────────────────────
 
-    def resolve(self, interceptions, patterns, shalou_hits=None,
+    def _resolve_core(self, interceptions, patterns, shalou_hits=None,
                 closure_state=None, pace_channel=None, context=None,
                 constancy_state=None, fast_path: bool = False):
         """
@@ -196,7 +207,7 @@ class ConflictArbiter:
         P1: 一二不过三阻断指令优先 → block
         P2: 止观门事毕清零（真实输入 closure_state：closed/archived → 放行；open/pending → 不因止观门放行）
         P3: 恒常门任务恢复优先（真实输入 constancy_state：has_pending/resumed → 放行继续；恢复信号在"衡"中统一决策）
-            缓急律降级：仅作宕机/节奏工具保留（pace_channel fast_path/downtime → 快速通道），不入九章
+            缓急律：只有 fast_path 可走快速通道；宕机时段仅作观测提示，不入九章
         P4: 守三改进规则 vs 攻七成功模式 → 置信度裁决（delta>0.1 才判冲突，delta≤0.1 守三优先不误报）
         P5: 举一反三 staging 规则不参与实时仲裁
         P6: Shalou 语义记忆权重（历史经验双向调节规则/模式置信度，调权±0.3/单轮±0.1，仅影响 P4 与兜底，不凌驾 P0-P3）
@@ -218,13 +229,25 @@ class ConflictArbiter:
 
         # v3.6: 审计型规则（action 含 audit_only/record_*）仅记录不阻断
         # 修复：P4 置信度裁决曾把审计规则当拦截指令，导致 pre_tool 场景误 block
-        audit_rules = [r for r in interceptions if ("audit_only" in (getattr(r, "action", "") or ""))]
+        # [ACC-OPS-022 2026-09-15 根治] 同族漏洞：**建议型**规则（action 首段 = suggest /
+        #   建议 / recommend / warn_and_suggest_* / remind）同样参与 P4「守三 vs 攻七」裁决，
+        #   一旦在「置信度持平」分支胜出就产出 BLOCK —— 建议被当成拦截指令。
+        #   实测代价：rule_ps_stdin_bom_guard(action=suggest) 累计阻断 45 次、
+        #   rule_windup_discipline_must_be_executable(建议) 19 次；单次会话误拦 6 条命令。
+        #   口径：**命中不等于该阻断**。建议正文仍经 matched_actions/inject 送达 AI，提示不丢。
+        _advisory_heads = ("audit_only", "suggest", "recommend", "warn_and_suggest",
+                           "remind", "notify", "建议", "提示", "提醒")
+        def _advisory_head(r):
+            _a = (getattr(r, "action", "") or "").strip().lower()
+            return _a.split(";")[0].strip() if _a else ""
+        audit_rules = [r for r in interceptions
+                       if any(_advisory_head(r).startswith(_h) for _h in _advisory_heads)]
         if audit_rules:
             interceptions = [r for r in interceptions if r not in audit_rules]
             if not interceptions:
                 return ArbitrationResult(
                     decision=ResolutionType.ALLOW,
-                    reason=f"[裁决律] 审计型规则触发({[r.id for r in audit_rules]})，仅记录不阻断"
+                    reason=f"[裁决律] 建议/审计型规则触发({[r.id for r in audit_rules]})，仅提醒不阻断"
                 )
 
         # ── 辅助函数：检测规则归属原则 ──
@@ -356,7 +379,7 @@ class ConflictArbiter:
         # pace_channel: pacemaker.classify() 输出 {"channel": "fast_path"|"normal"|"full_path"|"downtime", ...}
         _urgent_channel = None
         if pace_channel and isinstance(pace_channel, dict):
-            _urgent_channel = pace_channel.get("channel") in ("fast_path", "downtime")
+            _urgent_channel = pace_channel.get("channel") == "fast_path"
         if groups["缓急律"]:
             if _urgent_channel is True:
                 return ArbitrationResult(
@@ -533,6 +556,148 @@ class ConflictArbiter:
             decision=ResolutionType.ALLOW,
             reason="无活跃规则触发，放行"
         )
+
+    def _build_decision_chain(
+        self,
+        result,
+        interceptions,
+        patterns,
+        *,
+        shalou_hits=None,
+        constancy_state=None,
+        fast_path=False,
+    ):
+        reason = str(getattr(result, "reason", "") or "")
+        rule_items = list(interceptions or [])
+        pattern_items = list(patterns or [])
+        p1_items = [
+            str(getattr(rule, "id", "") or "")
+            for rule in rule_items
+            if str(getattr(rule, "lifecycle_status", "") or "")
+            in ("blocking", "critical", "alerting")
+        ]
+        p1_outcome = (
+            "selected" if "[裁决律P1]" in reason
+            else "triggered_not_selected" if p1_items
+            else "not_triggered"
+        )
+
+        constancy = constancy_state if isinstance(constancy_state, dict) else {}
+        p3_outcome = (
+            "selected" if bool(constancy.get("resumed"))
+            else "pending_deferred" if bool(constancy.get("has_pending"))
+            else "not_triggered"
+        )
+
+        active_rules = [
+            rule for rule in rule_items
+            if str(getattr(rule, "lifecycle_status", "active") or "active")
+            == "active"
+        ]
+        active_patterns = [
+            pattern for pattern in pattern_items
+            if str(getattr(pattern, "lifecycle_status", "active") or "active")
+            == "active"
+        ]
+        if "[裁决律P4]" in reason:
+            p4_outcome = "selected"
+        elif fast_path:
+            p4_outcome = "skipped_fast_path"
+        elif active_rules and active_patterns:
+            p4_outcome = "evaluated_no_override"
+        else:
+            p4_outcome = "not_triggered"
+
+        adjustments = list(getattr(self, "_p6_adjustments", []) or [])
+        if bool(constancy.get("resumed")):
+            p6_outcome = "suppressed_by_p3"
+        elif fast_path:
+            p6_outcome = "skipped_fast_path"
+        elif adjustments:
+            p6_outcome = "applied"
+        elif shalou_hits:
+            p6_outcome = "considered_no_adjustment"
+        else:
+            p6_outcome = "no_memory"
+
+        excluded = [
+            str(getattr(rule, "id", "") or "")
+            for rule in rule_items
+            if str(getattr(rule, "lifecycle_status", "active") or "active")
+            != "active"
+        ]
+        if excluded and not active_rules:
+            p5_outcome = "excluded_all"
+        elif excluded:
+            p5_outcome = "excluded_staging"
+        else:
+            p5_outcome = "none_excluded"
+
+        winning_id = str(getattr(getattr(result, "winning_rule", None), "id", "") or "")
+        return [
+            {
+                "priority": "P1",
+                "name": "一二不过三",
+                "outcome": p1_outcome,
+                "rule_ids": p1_items,
+            },
+            {
+                "priority": "P3",
+                "name": "恒常门任务恢复",
+                "outcome": p3_outcome,
+                "task_count": len(constancy.get("tasks") or []),
+            },
+            {
+                "priority": "P4",
+                "name": "守三/攻七置信度",
+                "outcome": p4_outcome,
+                "winning_rule_id": winning_id,
+            },
+            {
+                "priority": "P4+",
+                "name": "W11强制激活",
+                "outcome": "not_evaluated",
+                "signal_ids": [],
+            },
+            {
+                "priority": "P6",
+                "name": "语义记忆调权",
+                "outcome": p6_outcome,
+                "adjustments": adjustments,
+            },
+            {
+                "priority": "P5",
+                "name": "staging实时隔离",
+                "outcome": p5_outcome,
+                "excluded_rule_ids": excluded,
+            },
+        ]
+
+    def resolve(self, interceptions, patterns, shalou_hits=None,
+                closure_state=None, pace_channel=None, context=None,
+                constancy_state=None, fast_path: bool = False):
+        """Run arbitration and attach a machine-readable P1–P6 ledger."""
+        self._p6_adjustments = []
+        result = self._resolve_core(
+            interceptions,
+            patterns,
+            shalou_hits=shalou_hits,
+            closure_state=closure_state,
+            pace_channel=pace_channel,
+            context=context,
+            constancy_state=constancy_state,
+            fast_path=fast_path,
+        )
+        result.decision_chain = self._build_decision_chain(
+            result,
+            interceptions,
+            patterns,
+            shalou_hits=shalou_hits,
+            constancy_state=constancy_state,
+            fast_path=fast_path,
+        )
+        return result
+
     def _check_degradation(self) -> Optional[ArbitrationResult]:
         """自动降级熔断检查"""
         now = time.time()

@@ -3,7 +3,8 @@
 检查: 1) Shalou 可加载  2) 双存储一致性  3) 无恒真规则  4) 关键规则存在  5) 会话无图片残留
 输出: JSON 结果 + 追加审计日志。异常写 WARN/ERROR 标记（不再静默）。
 """
-import io, sys, json, os, re, datetime, glob, traceback
+import io, sys, json, os, re, datetime, glob, traceback, subprocess
+from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -12,6 +13,42 @@ sys.path.insert(0, ENGINE_DIR)
 AUDIT_LOG = os.path.join(os.path.dirname(ENGINE_DIR), "var", "logs", "diegin_audit.log")
 STATE_DIR = os.path.join(os.path.dirname(ENGINE_DIR), "var", "state")
 RESULT_FILE = os.path.join(STATE_DIR, "diegin_self_check.json")
+
+
+def _external_audit_readonly_active():
+    session_id = str(
+        os.environ.get("CODEX_THREAD_ID")
+        or os.environ.get("CODEX_SESSION_ID")
+        or ""
+    ).strip()
+    roots = []
+    if os.environ.get("DGEN_HOME"):
+        roots.append(Path(os.environ["DGEN_HOME"]))
+    if os.environ.get("CODEX_HOME"):
+        roots.append(Path(os.environ["CODEX_HOME"]) / "diegin")
+    roots.append(Path(__file__).resolve().parents[1])
+    path = None
+    for root in roots:
+        candidate = root / "var" / "state" / "external_audit_mode.json"
+        if candidate.is_file():
+            path = candidate
+            break
+    if path is None:
+        return False
+    try:
+        with io.open(path, encoding="utf-8-sig") as handle:
+            document = json.load(handle) or {}
+        if not document.get("active"):
+            return False
+        if session_id and str(document.get("session_id") or "") != session_id:
+            return False
+        expires = datetime.datetime.fromisoformat(str(document.get("expires_at") or ""))
+        if expires.tzinfo is None:
+            expires = expires.astimezone()
+        return expires > datetime.datetime.now().astimezone()
+    except Exception:
+        return False
+
 
 def log(msg):
     ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
@@ -30,6 +67,64 @@ def log(msg):
     except Exception as e:
         print(f"SELF-CHECK log fail: {e}", file=sys.stderr)
 
+# ── [W1-G 2026-10-04 全去时间化] 轮次侧工具（供死规则 / staging 陈旧判定）──
+ROUNDS_PER_DAY_EST = 1700   # W0-4 换算口径，仅用于缺轮次字段时的兜底近似
+# [ACC-OPS-111 2026-10-14] 陈旧/死亡阈值（**轮次口径 · 唯一真源**）——
+#   本模块 10)/11c) 与 `call_diegin.audit_staging` 的清理动作**共用**这两个常量。
+#   起因（实测）：W1-G(2026-10-04) 把 self_check 的尺子由「7 天/14 天」改成「40/80 轮」，
+#   却漏改 audit_staging 里同一语义的 `age_days > 14` ⇒ 自检报积压并指引去跑 audit_staging，
+#   而清理器回「还年轻」(archived=0/kept=1) ⇒ **判红无修复路径**。同语义判据必须同源。
+STALE_RULE_ROUNDS = 40      # active 规则从未触发 ⇒ 死规则（原「7 天」）
+STALE_STAGING_ROUNDS = 80   # staging 从未触发 ⇒ 积压（原「14 天」）
+
+def _self_check_round_ctx():
+    """返回 (当前轮次, holder_state.rule_created_rounds 物化表)。读取失败返回 (0, {})。"""
+    try:
+        with io.open(os.path.join(STATE_DIR, "self_mirror.json"), "r", encoding="utf-8-sig") as f:
+            _rnd = int((json.load(f) or {}).get("round", 0) or 0)
+    except Exception:
+        _rnd = 0
+    try:
+        with io.open(os.path.join(STATE_DIR, "holder_state.json"), "r", encoding="utf-8-sig") as f:
+            _cmap = (json.load(f) or {}).get("rule_created_rounds") or {}
+    except Exception:
+        _cmap = {}
+    return _rnd, (_cmap if isinstance(_cmap, dict) else {})
+
+def _self_check_created_round(rule, cmap, rnd, now_utc):
+    """规则基准轮次：rule.created_round → holder_state.rule_created_rounds（holder 写入）。
+    无记录返回 None（跳过，不误判为陈旧）。**不读时钟**（迁移基线法）。
+    now_utc 仅为兼容调用签名保留，不使用。"""
+    _c = int(rule.get("created_round", 0) or 0)
+    if _c > 0:
+        return _c
+    _c = int((cmap or {}).get(str(rule.get("id", "") or ""), 0) or 0)
+    return _c if _c > 0 else None
+
+
+def _source_health_observation(probe_result, snapshot_ts):
+    state = probe_result.get("state") or {}
+    snapshot = {
+        "ts": snapshot_ts,
+        "probe_ts": probe_result.get("ts", ""),
+    }
+    realtime = {
+        "mode": state.get("mode", "unknown"),
+        "consecutive_failed_rounds": int(
+            state.get("consecutive_failed_rounds", 0) or 0),
+        "last_failure_reason": state.get(
+            "last_failure_reason", state.get("last_detail", "")),
+        "recovery_progress": state.get("recovery_progress", ""),
+        "degraded_at": state.get(
+            "degraded_at", state.get("entered_degraded_at", "")),
+    }
+    realtime_ok = (
+        bool(probe_result.get("ok"))
+        and realtime["mode"] != "degraded"
+    )
+    return snapshot, realtime, realtime_ok
+
+
 def main():
     result = {
         "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -39,6 +134,24 @@ def main():
     }
     # 1) Shalou 可加载
     try:
+        from evo.source_health import probe as _probe_shalou
+        probe_result = _probe_shalou("shalou")
+        result["source_health_probe"] = probe_result
+        (_snapshot, _realtime, _realtime_ok) = _source_health_observation(
+            probe_result, result["ts"])
+        result["source_health_snapshot"] = _snapshot
+        result["source_health_realtime"] = _realtime
+        result["checks"]["source_health_realtime_ok"] = _realtime_ok
+        if not _realtime_ok:
+            result["issues"].append(
+                "source health is not normal: mode=%s recovery=%s reason=%s"
+                % (
+                    _realtime.get("mode", "unknown"),
+                    _realtime.get("recovery_progress", ""),
+                    _realtime.get("last_failure_reason", ""),
+                ))
+        if not probe_result.get("ok"):
+            raise RuntimeError(probe_result.get("detail") or "source health probe failed")
         from evo.rule_engine import RuleEngine
         engine = RuleEngine()
         m = engine._shalou
@@ -50,6 +163,10 @@ def main():
             space = m.get_space(m.SPACE_RULE)
             mid_count = len(space.memory_units)
             result["shalou_rule_units"] = mid_count
+            if int(probe_result.get("rule_count", -1)) != int(mid_count):
+                raise RuntimeError(
+                    "Shalou 规则数不一致: probe=%s engine=%s" %
+                    (probe_result.get("rule_count"), mid_count))
     except Exception as e:
         result["checks"]["shalou_loadable"] = False
         result["issues"].append(f"Shalou 加载异常: {e}")
@@ -57,13 +174,11 @@ def main():
         mid_count = 0
         engine = None
 
-    # 1b) 文档 11 空间完整性（2026-09-07 终稿：goal/anomaly_vault/verification 已注册）
+    # 1b) 真源 11 空间完整性（第三腔=engine_state；state/raw_file 仅为迁移兼容）
     try:
         if engine is not None and m is not None:
             stats = m.space_stats()
-            required = {m.SPACE_RULE, m.SPACE_PATTERN, m.SPACE_TRADE, m.SPACE_ABSTRACT,
-                        m.SPACE_GOAL, m.SPACE_CASE_PROTOTYPE, m.SPACE_ANOMALY_VAULT,
-                        m.SPACE_CODEX, m.SPACE_RAW_CHAT, m.SPACE_STATE, m.SPACE_VERIFICATION}
+            required = set(m.CANONICAL_SPACES)
             missing = sorted(required - set(stats))
             result["checks"]["doc_11_spaces_present"] = not missing
             if missing:
@@ -246,13 +361,15 @@ def main():
         result["checks"]["stdin_bom_guard"] = False
         result["issues"].append("stdin BOM 防御检查异常: %s" % e)
 
-    # 10) 死规则检测（去伪存真）：active 且创建超 7 天且从未触发 → 显性暴露
+    # 10) 死规则检测（去伪存真）：active 且创建超 40 轮且从未触发 → 显性暴露
+    # [W1-G 2026-10-04 全去时间化] 原「7 天」改「40 轮」；判定只比轮次。
     # 说明：仅报告不置 failed，避免存量死规则每次自检触发 strike 误伤正常流程。
     try:
         rj = os.path.join(ENGINE_DIR, "evo", "rules", "interception_rules.json")
         dead = []
         with io.open(rj, "r", encoding="utf-8") as f:
             jrules = json.load(f)
+        _rnd, _cmap = _self_check_round_ctx()
         now = datetime.datetime.now(datetime.timezone.utc)
         for r in jrules:
             if r.get("lifecycle_status") != "active":
@@ -260,24 +377,17 @@ def main():
             if (r.get("triggered_count") or 0) > 0:
                 continue
             ca = r.get("created_at", "")
-            if not ca:
+            _cr = _self_check_created_round(r, _cmap, _rnd, now)
+            if _cr is None:
                 continue
-            try:
-                if ca.endswith("Z"):
-                    ca = ca[:-1] + "+00:00"
-                dt = datetime.datetime.fromisoformat(ca)
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=datetime.timezone.utc)
-                age_days = (now - dt).total_seconds() / 86400
-            except Exception:
-                continue
-            if age_days > 7:
+            if _rnd - _cr > STALE_RULE_ROUNDS:
                 dead.append({"id": r.get("id"), "created": ca, "triggered": 0,
+                             "created_round": _cr,
                              "trigger": (r.get("trigger_condition") or "")[:80]})
         result["dead_rules"] = dead
         result["dead_rule_count"] = len(dead)
         if dead:
-            result["issues"].append("死规则 %d 条（active 超7天从未触发）: %s"
+            result["issues"].append("死规则 %d 条（active 超40轮从未触发）: %s"
                                     % (len(dead), ", ".join(d["id"] for d in dead[:10])))
     except Exception as e:
         result["dead_rules"] = []
@@ -315,40 +425,96 @@ def main():
         result["checks"]["no_hollow_patterns"] = False
         result["issues"].append("空壳模式检查异常: %s" % e)
 
-    # 11c) staging 积压预警（防再生）：超14天未触发或数量超标 → 建议 audit_staging
+    # 11b-2) 攻七 Shalou pattern v1 字段与语义重复检查。
+    try:
+        from evo.rule_audit import audit_pattern_library
+        _all_patterns = []
+        for _name in ("success_patterns.json", "success_patterns_archive.json"):
+            _pj = os.path.join(ENGINE_DIR, "evo", "rules", _name)
+            if os.path.exists(_pj):
+                with io.open(_pj, "r", encoding="utf-8") as _pf:
+                    _all_patterns.extend(json.load(_pf))
+        _paudit = audit_pattern_library(_all_patterns)
+        result["pattern_schema_audit"] = _paudit
+        result["checks"]["pattern_schema_valid"] = bool(_paudit.get("schema_ok"))
+        if not _paudit.get("schema_ok"):
+            result["issues"].append(
+                "成功模式 Schema 不合规: missing=%d invalid_canonical_id=%d"
+                % (
+                    _paudit.get("missing_required_count", 0),
+                    _paudit.get("invalid_canonical_id_count", 0),
+                )
+            )
+        _dup_active = [
+            g for g in (_paudit.get("semantic_duplicate_groups") or [])
+            if len(g.get("pattern_ids") or []) > 1
+        ]
+        result["checks"]["no_semantic_duplicate_patterns"] = not _dup_active
+        if _dup_active:
+            result["issues"].append(
+                "成功模式存在 %d 个语义重复组，建议运行 diegin_pattern_dedupe.py"
+                % len(_dup_active)
+            )
+    except Exception as e:
+        result["checks"]["pattern_schema_valid"] = False
+        result["checks"]["no_semantic_duplicate_patterns"] = False
+        result["issues"].append("成功模式 Schema/重复检查异常: %s" % e)
+
+    # 11c) staging 积压预警（防再生）：超 80 轮未触发或数量超标 → 建议 audit_staging
+    # [W1-G 2026-10-04 全去时间化] 原「14 天」改「80 轮」（方案 W1-G 明定 40/80：死规则 7天→40 / staging 14天→80）。
+    # [P0-4 2026-10-04 保留并标注] 已知休眠条目：var/state/staging_ack.json 显式登记后，
+    #   在 ack_round + window 轮内**仍上报但不判红**；超窗后重新判红（复审到期）。不删任何数据。
     try:
         rj2 = os.path.join(ENGINE_DIR, "evo", "rules", "interception_rules.json")
         with io.open(rj2, "r", encoding="utf-8") as f:
             jrules2 = json.load(f)
         staging_all = [r for r in jrules2 if r.get("lifecycle_status") == "staging"]
+        _rnd2, _cmap2 = _self_check_round_ctx()
         now2 = datetime.datetime.now(datetime.timezone.utc)
         stale_staging = []
         for r in staging_all:
             if (r.get("triggered_count") or 0) > 0:
                 continue
             ca2 = r.get("created_at", "")
-            if not ca2:
+            _cr2 = _self_check_created_round(r, _cmap2, _rnd2, now2)
+            if _cr2 is None:
                 continue
-            try:
-                if ca2.endswith("Z"):
-                    ca2 = ca2[:-1] + "+00:00"
-                dt2 = datetime.datetime.fromisoformat(ca2)
-                if dt2.tzinfo is None:
-                    dt2 = dt2.replace(tzinfo=datetime.timezone.utc)
-                age_days = (now2 - dt2).total_seconds() / 86400
-            except Exception:
-                continue
-            if age_days > 14:
-                stale_staging.append({"id": r.get("id"), "age_days": round(age_days, 1)})
+            if _rnd2 - _cr2 > STALE_STAGING_ROUNDS:
+                stale_staging.append({"id": r.get("id"), "stale_rounds": _rnd2 - _cr2,
+                                      "created_round": _cr2})
+        # [P0-4] 标注白名单：已知休眠 staging 在复审窗内不计入判红（仍上报）。
+        try:
+            with io.open(os.path.join(STATE_DIR, "staging_ack.json"), "r", encoding="utf-8-sig") as _fa:
+                _ack = json.load(_fa) or {}
+        except Exception:
+            _ack = {}
+        _ack_items = _ack.get("items") or {}
+        _ack_win = int(_ack.get("window_rounds", 40) or 40)
+        _ack_list, _stale_final = [], []
+        for _s in stale_staging:
+            _a = _ack_items.get(_s["id"]) or {}
+            _ar = int(_a.get("ack_round", 0) or 0)
+            if _ar > 0 and (_rnd2 - _ar) < _ack_win:
+                _s2 = dict(_s); _s2["ack_round"] = _ar; _s2["ack_reason"] = _a.get("reason", "")
+                _ack_list.append(_s2)
+            else:
+                _stale_final.append(_s)
+        stale_staging = _stale_final
+        result["staging_acknowledged_count"] = len(_ack_list)
+        result["staging_acknowledged"] = _ack_list
         result["staging_count"] = len(staging_all)
         result["stale_staging_count"] = len(stale_staging)
         result["stale_staging"] = stale_staging
         if stale_staging:
             result["checks"]["no_stale_staging"] = False
-            result["issues"].append("staging 积压 %d 条（超14天未触发，建议 audit_staging 清理）: %s"
+            result["issues"].append("staging 积压 %d 条（超80轮未触发，建议 audit_staging 清理）: %s"
                                     % (len(stale_staging), ", ".join(s["id"] for s in stale_staging[:10])))
         else:
             result["checks"]["no_stale_staging"] = True
+        if _ack_list:
+            result["issues"].append("staging 已标注休眠 %d 条（复审窗 %d 轮内不判红）: %s"
+                                    % (len(_ack_list), _ack_win,
+                                       ", ".join(s["id"] for s in _ack_list[:10])))
     except Exception as e:
         result["staging_count"] = -1
         result["stale_staging_count"] = -1
@@ -421,8 +587,18 @@ def main():
             with io.open(os.path.join(STATE_DIR, "strikes_db.json"), "r", encoding="utf-8") as f:
                 st2 = json.load(f)
             n_strikes = len(st2) if isinstance(st2, (dict, list)) else 0
-            if baseline.get("strikes_max") and n_strikes > baseline["strikes_max"]:
-                regressions.append("strikes 超限: cur=%d max=%d" % (n_strikes, baseline["strikes_max"]))
+            # [v1.3.1 S8-01/S8-02] 上限真源 = var/state/thresholds.json::strikes_max
+            #   （语义=错误类型数上限）；system_baseline.json 仅在真源读不到时作**退化**读数。
+            _smax, _ssrc = None, "thresholds.json"
+            try:
+                _th = json.load(io.open(os.path.join(STATE_DIR, "thresholds.json"), encoding="utf-8-sig"))
+                _smax = _th.get("strikes_max")
+            except Exception:
+                _smax = None
+            if _smax is None:
+                _smax, _ssrc = baseline.get("strikes_max"), "system_baseline.json(退化)"
+            if _smax and n_strikes > _smax:
+                regressions.append("strikes 超限: cur=%d max=%d (源=%s)" % (n_strikes, _smax, _ssrc))
         except Exception:
             pass
         root = os.path.dirname(ENGINE_DIR)
@@ -536,6 +712,149 @@ def main():
     except Exception as e:
         result["checks"]["engine_integrity"] = False
         result["issues"].append("引擎完整性检查异常: %s" % e)
+    # 文档唯一真源一致性（2026-10-06 W2）：真源 .txt ↔ 派生镜像。判据实体在 %DEV_ROOT%\文档\，
+    #   本自检只经 bin 薄包装调用它 —— **不复制判据**（复制即制造第二个真源，正是该判据要治的病）。
+    #   fail-closed：rc≠0（漂移 / 缺依赖不可判）**一律记红**，逐字对齐闸门口径 ——「读不到」不是「没问题」。
+    try:
+        _base_profile = os.path.join(os.path.dirname(ENGINE_DIR), "config", "base-profile.json")
+        _doc_optional = (
+            os.path.isfile(_base_profile)
+            and not str(os.environ.get("DGEN_DOC_ROOT") or "").strip()
+        )
+        if _doc_optional:
+            result["checks"]["doc_truth_consistent"] = True
+            result["doc_truth"] = {
+                "configured": False,
+                "rc": 0,
+                "bad": [],
+                "tail": "audit reference not installed in runtime-only base",
+            }
+            raise StopIteration
+        _dt_ps = os.path.join(os.path.dirname(ENGINE_DIR), "bin", "diegin_doc_truth.ps1")
+        if not os.path.isfile(_dt_ps):
+            _dt_rc, _dt_tail = 2, "校验入口不存在（缺依赖 ⇒ 不可判）：%s" % _dt_ps
+        else:
+            try:
+                _dt_env = os.environ.copy()
+                _dt_env.setdefault("DGEN_PYTHON", sys.executable)
+                _dt_env.setdefault("PYTHON_EXE", sys.executable)
+                _dt_r = subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", _dt_ps],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=300, cwd=os.path.dirname(_dt_ps), env=_dt_env)
+                _dt_rc = _dt_r.returncode
+                _dt_tail = ((_dt_r.stdout or "") + (_dt_r.stderr or "")).strip()
+            except Exception as _dt_e:
+                _dt_rc, _dt_tail = 2, "执行异常（不可判）：%s" % str(_dt_e)[:200]
+        _dt_bad = [l.strip() for l in _dt_tail.splitlines()
+                   if l.strip().startswith(("!!", "~"))]
+        result["checks"]["doc_truth_consistent"] = (_dt_rc == 0)
+        result["doc_truth"] = {"rc": _dt_rc, "bad": _dt_bad[:8], "tail": _dt_tail[-400:]}
+        if _dt_rc != 0:
+            result["issues"].append("文档真源不一致 / 不可判（rc=%s）: %s"
+                                    % (_dt_rc, "；".join(_dt_bad[:4]) or _dt_tail[-300:]))
+    except StopIteration:
+        pass
+    except Exception as e:
+        result["checks"]["doc_truth_consistent"] = False
+        result["issues"].append("文档真源校验异常: %s" % e)
+    # 零定时器终态 [2026-10-11 · ACC-OPS-092]：调度由**轮次驱动**（due_tasks.py）承担，
+    #   OS 计划任务一律注销（含 DGEN-Watchdog）；**外部性不随任务一起删** —— 改由
+    #   「执行在迭进内（SessionStart 落痕）+ 判断与喊人在迭进外（链审计_迭进.py 读痕）」承担
+    #   （2026-10-13 · ACC-OPS-105）。
+    #   本项与 G1 的 os_task / watchdog / round_driver 三条**同源**（§14.5.7②：新增闸门判据
+    #   ⇒ 自检须登记同一检查项，否则「G1 有、自检盲」—— 2026-09-24「套件红而自检 17/17 全绿」
+    #   的老事故形状）。口径与 doc_truth_consistent 一致：**fail-closed**，任何一环读不到即判红
+    #   （「读不到」不是「没问题」）。
+    #   四环：① 刻度源 engine/due_tasks.py 在位且可读（DUE_ROUNDS + rounds_for）；
+    #         ② 两个回合边界钩子均挂载 due_tasks.py（注销 OS 任务后有替代 ⇒ 不会静默停摆）；
+    #         ③ OS 层 **DGEN-* 活动任务为 0**（含 DGEN-Watchdog 自己 —— 2026-10-13 改判）；
+    #         ④ 外部观察者链条在位（执行体 diegin_watchdog.ps1 + 痕 watchdog_status.json +
+    #            迭进之外的读者 链审计_迭进.py；**判断与喊人在迭进外** —— ACC-OPS-105）。
+    try:
+        _term, _term_bad = {}, []
+        _scale_ok = False
+        _drv_py = os.path.join(ENGINE_DIR, "due_tasks.py")
+        if os.path.isfile(_drv_py):
+            try:
+                import importlib.util as _ilu
+                _sp2 = _ilu.spec_from_file_location("_dgen_due_for_sc", _drv_py)
+                _dm2 = _ilu.module_from_spec(_sp2)
+                _sp2.loader.exec_module(_dm2)
+                _scale_ok = (bool(dict(getattr(_dm2, "DUE_ROUNDS", {}) or {}))
+                             and callable(getattr(_dm2, "rounds_for", None)))
+            except Exception:
+                _scale_ok = False
+        _term["round_scale_source"] = _scale_ok
+        if not _scale_ok:
+            _term_bad.append("刻度源缺失/不可读")
+        _hook_miss = []
+        for _hn in ("diegin_session_start.ps1", "diegin_pre_reply.ps1"):
+            _hx = ""
+            try:
+                _hx = io.open(os.path.join(os.path.dirname(ENGINE_DIR), "hooks", _hn),
+                              encoding="utf-8-sig", errors="replace").read()
+            except Exception:
+                _hx = ""
+            if "due_tasks.py" not in _hx:
+                _hook_miss.append(_hn)
+        _term["round_driver_missing_hooks"] = _hook_miss
+        if _hook_miss:
+            _term_bad.append("驱动挂载缺失 %s" % _hook_miss)
+        _os_ok = False
+        _os_detail = "不可判：powershell 查询失败或不可用"
+        try:
+            # [2026-10-13 · ACC-OPS-105] 反向判据对**整个 DGEN-*** 生效（含 DGEN-Watchdog 自己）：
+            #   旧口径「DGEN-Watchdog 在位」已废除 —— 外部性改由「执行体 + 痕 + 迭进之外的读者」承担。
+            _q = ("$a=@(Get-ScheduledTask -TaskName 'DGEN-*' -ErrorAction SilentlyContinue |"
+                  " Where-Object { $_.State -ne 'Disabled' });"
+                  "'{0}|{1}' -f $a.Count, (($a | ForEach-Object { $_.TaskName }) -join ',')")
+            _pr = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                                  "-Command", _q], capture_output=True, text=True,
+                                 encoding="utf-8", errors="replace", timeout=60)
+            _out2 = (_pr.stdout or "").strip()
+            if "|" in _out2:
+                _n_live = _out2.split("|")[0].strip()
+                _nm_live = _out2.split("|")[1].strip()
+                _os_ok = (_n_live == "0")
+                _os_detail = "DGEN-* 活动任务=%s%s" % (_n_live, ("（" + _nm_live + "）") if _nm_live else "")
+        except Exception as _oe:
+            _os_detail = "不可判：%s" % str(_oe)[:120]
+        _term["os_tasks"] = _os_detail
+        if not _os_ok:
+            _term_bad.append("OS 任务不符合终态（%s）" % _os_detail)
+        # External observer integration is optional and configured by the host.
+        _wd_miss = []
+        _wd_configured = False
+        for _wp, _wt in ((os.environ.get("DGEN_WATCHDOG_PS", ""), "执行体"),
+                         (os.environ.get("DGEN_CHAIN_AUDIT_PS", ""), "外部读者")):
+            if not _wp:
+                continue
+            _wd_configured = True
+            if not os.path.isfile(_wp):
+                _wd_miss.append("%s 不在位: %s" % (_wt, _wp))
+        _wdrcpt = os.environ.get("DGEN_WATCHDOG_RECEIPT", "")
+        if _wdrcpt:
+            _wd_configured = True
+            try:
+                with io.open(_wdrcpt, encoding="utf-8-sig") as _rf:
+                    _wdrec = json.load(_rf)
+                _ids = {str(_x.get("id")) for _x in (_wdrec.get("checks") or []) if isinstance(_x, dict)}
+                if {"round_scale_source", "round_driver_wired", "os_task_absent"} - _ids:
+                    _wd_miss.append("痕缺静态三问（实得 %s）" % sorted(_ids))
+            except Exception as _re2:
+                _wd_miss.append("痕不可读/不可解析: %s" % str(_re2)[:80])
+        _term["watchdog_chain"] = "not_configured" if not _wd_configured else (
+            "ok" if not _wd_miss else "；".join(_wd_miss))
+        if _wd_miss:
+            _term_bad.append("外部观察者链条失守（%s）" % "；".join(_wd_miss))
+        result["scheduler_terminal"] = _term
+        result["checks"]["scheduler_terminal"] = (not _term_bad)
+        if _term_bad:
+            result["issues"].append("零定时器终态失守: " + "；".join(_term_bad))
+    except Exception as e:
+        result["checks"]["scheduler_terminal"] = False
+        result["issues"].append("零定时器终态检查异常: %s" % e)
     # 汇总
     failed = [k for k, v in result["checks"].items() if v is False]
     result["status"] = "FAIL" if failed else "ok"
@@ -548,8 +867,9 @@ def main():
         "stdin_bom_guard": "stdin_bom_guard",
         "engine_integrity": "engine_integrity",
     }
+    _audit_readonly = _external_audit_readonly_active()
     for check_key, error_type in PREVENTION_STRIKE_MAP.items():
-        if result["checks"].get(check_key) is False:
+        if not _audit_readonly and result["checks"].get(check_key) is False:
             try:
                 from evo.main import _get_tracker
                 _get_tracker().record_self_error(
@@ -562,22 +882,37 @@ def main():
                 result["issues"].append("strike 记录失败 %s: %s" % (error_type, _se))
 
     # 写状态文件
-    try:
-        os.makedirs(STATE_DIR, exist_ok=True)
-        tmp = RESULT_FILE + ".tmp"
-        with io.open(tmp, "w", encoding="utf-8") as f:
-            json.dump(result, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, RESULT_FILE)
-    except Exception as e:
-        result["issues"].append(f"写状态文件异常: {e}")
+    if _audit_readonly:
+        result["audit_readonly_write_suppressed"] = True
+        log("external audit readonly: result-state write suppressed")
+    else:
+        try:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            tmp = RESULT_FILE + ".tmp"
+            with io.open(tmp, "w", encoding="utf-8") as f:
+                json.dump(result, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, RESULT_FILE)
+        except Exception as e:
+            result["issues"].append(f"写状态文件异常: {e}")
 
     log(f"status={result['status']} checks={json.dumps(result['checks'], ensure_ascii=False)} issues={len(result['issues'])}")
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result["status"] == "ok" else 1
 
 if __name__ == "__main__":
+    from process_lock import FileProcessLock
+    _run_lock = FileProcessLock(os.path.join(STATE_DIR, ".verification.lock"))
+    if not _run_lock.acquire(attempts=30, retry_delay=1.0):
+        print(json.dumps({
+            "status": "blocked",
+            "reason": "verification_run_locked",
+            "detail": "自检不得与 G2/G5/另一自检并发",
+        }, ensure_ascii=False))
+        sys.exit(2)
     try:
         sys.exit(main())
     except Exception:
         traceback.print_exc()
         sys.exit(2)
+    finally:
+        _run_lock.release()

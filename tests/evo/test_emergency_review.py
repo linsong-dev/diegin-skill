@@ -45,11 +45,13 @@ def test_round_counter_persists(tmp_path):
     check_emergency_deep_review("allow", f)
     with open(f, "r", encoding="utf-8") as fh:
         et = json.load(fh)
-    assert et["round"] == 1
+    assert et["round_legacy_emergency"] == 1
+    assert et["round_namespace"] == "legacy_emergency"
+    assert "round" not in et
     check_emergency_deep_review("allow", f)
     with open(f, "r", encoding="utf-8") as fh:
         et = json.load(fh)
-    assert et["round"] == 2
+    assert et["round_legacy_emergency"] == 2
 
 
 def test_exception_returns_false(tmp_path, monkeypatch):
