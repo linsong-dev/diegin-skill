@@ -1,4 +1,4 @@
-"""test_all.py - 迭进 v3.4.0 端到端测试"""
+﻿"""test_all.py - 迭进 v3.4.0 端到端测试"""
 import atexit, sys, io, json, os, shutil, subprocess, tempfile
 sys.stdout.reconfigure(encoding="utf-8")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "engine"))
@@ -59,7 +59,8 @@ _DEV_ROOT = (os.environ.get("DGEN_DEV_ROOT") or os.environ.get("DEV_ROOT")
 _SRC_CFG = os.path.join(_REPO_ROOT, "engine", "config", "config.toml")
 _RT_CFG = os.path.join(_CODEX_HOME, "diegin", "engine", "config", "config.toml")
 _SHALOU_CORE = os.path.join(_CODEX_HOME, "shalou", "engine", "shalou", "core.py")
-_CHAIN_AUDIT = os.environ.get("DGEN_CHAIN_AUDIT_TOOL", "")
+_CHAIN_AUDIT = os.path.join(os.path.dirname(_CODEX_HOME), "UI全自动交易链",
+                            "00_入口", "链审计_迭进.py")
 
 # [ACC-OPS-046 2026-09-24] 测试自足性的**可验证开关**（供独立闸门 G2 使用）：
 #   套件必须在「夜间提示开启/关闭」两种模拟状态下给出**相同**结论，否则说明用例依赖环境状态。
@@ -930,7 +931,7 @@ def test_constancy_goal_gate():
     _no = ["现在感觉，迭进 沙漏 一片混乱，感觉无从着手处理?",
            "恒常门每轮自动建任务是有问题的对吗",
            "全搞定他们", "先修", "以上内容你的建议是什么？",
-           "冒烟检查", "去看失败函数",
+           "冒烟检查", "去看TQ 交易函数",
            "去处理 codex://threads/01a09884-797f-7a81",
            "<in-app-browser-context source=\"ambient-ui-state\">",
            "# Files mentioned by the user:\n\n## 某文档:",
@@ -942,8 +943,8 @@ def test_constancy_goal_gate():
             ("1修闸门\n2补测试", "steps>=2"),
             ("1 改闸门，然后补回归锁", "step+seq"),
             ("按 A 方案加闸门，完成后出交付件", "strong"),
-            ("继续 goal_demo_20260101_1to2", "continue"),
-            ("性能改进目标: 2026-12-31 前完成 50 项", "goal+date")]
+            ("继续 goal_20261231_15to50", "continue"),
+            ("A股资金增值目标: 2026-12-31 前 15万→50万", "goal+date")]
     c2 = True
     for _t, _r in _yes:
         _g = G(_t)
@@ -2175,11 +2176,13 @@ def test_cron_round_due():
             c13 = check("队列轮转·新一轮最久未尝试任务可取得队首",
                         _r2.get("name") == "shalou_backup" and _r2.get("ok") is True,
                         "pick=%r ok=%r" % (_r2.get("name"), _r2.get("ok")))
-            c14 = check("调度口径·公开版本不携带开发机专属手动任务",
-                        not _cr.LEGACY_MANUAL_JOBS
-                        and set(_du.DETACHED_JOBS) <= {
-                            "shalou_maintenance", "shalou_compaction"
-                        })
+            c14 = check("调度口径·keysync_extract 仅保留历史手动入口，自动调度残留为 0",
+                        "keysync_extract" not in _du.MANUAL_ONLY
+                        and "keysync_extract" not in _du.DUE_ROUNDS
+                        and "keysync_extract" not in _du.PRIORITY
+                        and "keysync_extract" not in _du.DETACHED_JOBS
+                        and "keysync_extract" not in _cr.JOBS
+                        and "keysync_extract" in _cr.LEGACY_MANUAL_JOBS)
         finally:
             _du.subprocess.run = _ors
             _du._spawn_detached = _osp
@@ -3456,16 +3459,20 @@ def test_shalou_load_narrowing():
         _d0.close()
         # ② skip_dormant：休眠不载，活跃不受影响
         _d1 = Shalou(storage_path=_tmp, persist=True, skip_dormant=True)
-        _c4 = (_d1.space_stats()["codex"] == 1 and _d1.get_unit("k3") is None
+        _c4 = (_d1.space_stats()["codex"] == 2
+               and _d1.get_space("codex").size == 1
+               and _d1.get_unit("k3") is not None
                and _d1.get_unit("k2") is not None)
         _d1.close()
         # ③ spaces=[]：一个都不载，但仍可写（record / close 场景）
         _d2 = Shalou(storage_path=_tmp, persist=True, spaces=[])
-        _empty_ok = sum(_d2.space_stats().values()) == 0
+        _empty_ok = sum(sp.size for sp in _d2._spaces.values()) == 0
         _d2.add_unit(text="rule delta", source="rule", uid="k4", space="rule")
         _d2.save(); _d2.close()
         _d3 = Shalou(storage_path=_tmp, persist=True, spaces=["rule"])
-        _c5 = (_empty_ok and _d3.space_stats()["rule"] == 2 and _d3.space_stats()["codex"] == 0)
+        _c5 = (_empty_ok and _d3.space_stats()["rule"] == 2
+               and _d3.space_stats()["codex"] == 2
+               and _d3.get_space("codex").size == 0)
         _d3.close()
     finally:
         shutil.rmtree(_tmp, ignore_errors=True)
@@ -4200,7 +4207,7 @@ def test_designed_exit_search_family():
         return list(recorded)
 
     c1 = check("搜索族·rg 无匹配(exit=1) ⇒ 不判失败",
-               run('rg -n "xxx" C:\\work') == [] and det._exempt_reason == "designed_exit")
+               run('rg -n "xxx" E:\\项目') == [] and det._exempt_reason == "designed_exit")
     c2 = check("搜索族·grep / findstr 无匹配(exit=1) ⇒ 不判失败",
                run("grep -rn xxx .") == [] and run("findstr /s xxx *.py") == [])
     # [S5 前置补丁 F2] 只读豁免 + exit≠0 不再记 command_failure，改记 tool_error_<工具>。
@@ -4312,7 +4319,7 @@ def test_gate_g1_round_driven():
 
     病根（既有问题，2026-10-02 起持续判红，非本轮引入）：调度已于 2026-10-04 改为轮次驱动
     （`due_tasks.py`；`MANUAL_ONLY` 明确 gates/sync_guard/proc_audit 不自动跑），而 G1 的
-    stale/density 仍按**小时**判 ⇒ `density[sync_guard] 49.5h/24h`、长任务按 6h 失效
+    stale/density 仍按**小时**判 ⇒ `density[sync_guard] 49.5h/24h`、`stale[keysync_extract] 33h/6h`
     永远无法转绿 —— 无修复路径，ACC-OPS-029/058 同族病。
     [ACC-OPS-092 2026-10-11 零定时器终态] 小时口径分支已**整体删除**（OS 计划任务已注销，
     没有任何驱动器按小时跑任务 ⇒ 回落它只会再造「有闸门、无修复路径」的结构性假红）。

@@ -51,14 +51,15 @@ def test_shalou_maintenance_soft_dormants_oldest_and_is_idempotent(
     finally:
         con.close()
 
-    fake_integration = types.ModuleType("shalou.diegin_integration")
-    fake_integration.memory_decay = lambda round_no=None: {
+    fake_core = types.ModuleType("shalou.core")
+    fake_core.decay_database = lambda con, round_no=None: {
         "round": round_no,
         "dry_run": False,
+        "mode": "round",
     }
     fake_mapping = types.ModuleType("evo.mapping_lock")
     fake_mapping.check = lambda: {"ok": True}
-    monkeypatch.setitem(sys.modules, "shalou.diegin_integration", fake_integration)
+    monkeypatch.setitem(sys.modules, "shalou.core", fake_core)
     monkeypatch.setitem(sys.modules, "evo.mapping_lock", fake_mapping)
     monkeypatch.setitem(
         shalou_maintenance.RETENTION_UNITS,

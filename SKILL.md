@@ -34,7 +34,7 @@ metadata:
 
         label: "安装迭进引擎"
 
-  version: "v3.10.50"
+  version: "v3.10.51"
   date: "2027-01-01"
 ---
 

@@ -151,10 +151,11 @@ def main(argv=None):
                 _chunk = _drop[_i:_i + 500]
                 cur.execute("UPDATE memory_units SET status='dormant' WHERE rowid IN (%s)"
                             % ",".join("?" * len(_chunk)), _chunk)
-        # 记忆衰减（decay_and_dormancy 语义等价：经验空间强度衰减 + 低阈值休眠）
+        # 记忆衰减与保留期更新共用同一 SQLite writer/transaction，
+        # 不再在未提交写锁存在时另开连接。
         try:
-            from shalou.diegin_integration import memory_decay
-            decay = memory_decay(round_no=_round)
+            from shalou.core import decay_database
+            decay = decay_database(db, _round)
             log(f"decay={decay}")
             result["decay"] = decay
         except Exception as e:

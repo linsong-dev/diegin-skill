@@ -1148,8 +1148,23 @@ JOBS = {
     "shalou_compaction": {"fn": _job_shalou_compaction},
 }
 
-# 兼容旧 CLI 的空表；公开版本不携带开发机专属任务。
-LEGACY_MANUAL_JOBS = {}
+def _legacy_keysync_extract(_cfg):
+    """Expose the retired evidence tool only as an explicit historical entry."""
+    return {
+        "ok": False,
+        "ran": False,
+        "deprecated": True,
+        "error": "keysync_extract is retired; keep external historical evidence only",
+    }
+
+
+# 仅保留规范登记的历史手动入口；不进入自动调度、不写 cron_state。
+LEGACY_MANUAL_JOBS = {
+    "keysync_extract": {
+        "fn": _legacy_keysync_extract,
+        "deprecated": True,
+    },
+}
 
 
 def _record_failure(st, name, err, result=None):

@@ -12,7 +12,7 @@
 <p align="center">
   <a href="README.en.md"><img src="https://img.shields.io/badge/EN-README-blue" alt="English README"></a> | <a href="README.md"><img src="https://img.shields.io/badge/%E4%B8%AD%E6%96%87-README-red" alt="中文 README"></a> |
   <a href="https://github.com/linsong-dev/diegin-skill/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License"></a>
-  <img src="https://img.shields.io/badge/version-3.10.50-brightgreen" alt="Version">
+  <img src="https://img.shields.io/badge/version-3.10.51-brightgreen" alt="Version">
   <img src="https://img.shields.io/badge/python-3.10%2B-orange" alt="Python">
   <img src="https://img.shields.io/badge/Codex-ready-purple" alt="Codex">
 </p>
@@ -69,7 +69,7 @@
 | engine/evo/self_mirror.py | 自照镜·方向之镜（勇气信号×0.6/P6 静默影响） |
 | engine/evo/dashboard.py | 健康度仪表盘 |
 | 外置 shalou 包 | 通过 venv 安装，不在 diegin/engine 内置 |
-| references/whitepaper.md | 历史白皮书 v1.0；当前架构以 v1.3.5 十章规范为准 |
+| references/whitepaper.md | 历史白皮书 v1.0；当前架构以 v1.4.0 十章规范为准 |
 
 ## 十章（律令九章+持行 · 四律三门一锁一镜一衡）
 

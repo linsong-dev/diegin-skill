@@ -93,6 +93,7 @@ def build_response(event, decision=DECISION_ALLOW, reason="", inject=None,
         "inject": inject,
         "suggestions": suggestions or [],
         "platform": platform,
+        "trust_state": "verified",
         "ts": _now_iso(),
     }
     if extra:
@@ -152,7 +153,7 @@ def action_memory(r: dict) -> tuple:
     return text, key
 
 
-def _run(py, engine_py, mode, payload: dict, timeout=40) -> subprocess.CompletedProcess:
+def _run(py, engine_py, mode, payload: dict, timeout=25) -> subprocess.CompletedProcess:
     """subprocess 复用 call_diegin.py 现有模式（stdin JSON，UTF-8）。"""
     return subprocess.run(
         [py, engine_py, mode],
@@ -201,7 +202,12 @@ def dispatch(envelope: dict, py=None, engine_py=None) -> dict:
                 return build_response(event, decision=DECISION_ALLOW,
                                       reason="engine check non-json output",
                                       platform=platform,
-                                      extra={"engine_exit": p.returncode, "raw": out[:200]})
+                                      extra={
+                                          "engine_exit": p.returncode,
+                                          "raw": out[:200],
+                                          "trust_state": "unverified",
+                                          "error_code": "ENGINE_CHECK_NON_JSON",
+                                      })
             _inj, _inj_key = action_memory(r)
             return build_response(
                 event,
@@ -238,7 +244,11 @@ def dispatch(envelope: dict, py=None, engine_py=None) -> dict:
                 return build_response(event, decision=DECISION_ALLOW,
                                       reason="engine pre_reply non-json output",
                                       platform=platform,
-                                      extra={"raw": out[:200]})
+                                      extra={
+                                          "raw": out[:200],
+                                          "trust_state": "unverified",
+                                          "error_code": "ENGINE_PRE_REPLY_NON_JSON",
+                                      })
             return build_response(
                 event,
                 decision=_normalize_decision(r.get("decision", DECISION_ALLOW)),
@@ -317,7 +327,11 @@ def dispatch(envelope: dict, py=None, engine_py=None) -> dict:
     except Exception as exc:  # noqa: BLE001 契约层兜底：fail-open 放行并标注
         return build_response(event, decision=DECISION_ALLOW,
                               reason="contract dispatch error: %s" % exc,
-                              platform=platform, extra={"error": str(exc)})
+                              platform=platform, extra={
+                                  "error": str(exc),
+                                  "trust_state": "unverified",
+                                  "error_code": "ENGINE_DISPATCH_ERROR",
+                              })
 
 
 def self_test() -> int:
@@ -392,12 +406,16 @@ def main() -> int:
     except ValueError as ve:
         print(json.dumps({"contract": CONTRACT_VERSION, "decision": "allow",
                           "reason": "contract parse error: %s" % ve,
-                          "event": "unknown"}, ensure_ascii=False))
+                          "event": "unknown",
+                          "trust_state": "unverified",
+                          "error_code": "CONTRACT_PARSE_ERROR"}, ensure_ascii=False))
         return 0
     except Exception as exc:  # noqa: BLE001
         print(json.dumps({"contract": CONTRACT_VERSION, "decision": "allow",
                           "reason": "contract error: %s" % exc,
-                          "event": "unknown"}, ensure_ascii=False))
+                          "event": "unknown",
+                          "trust_state": "unverified",
+                          "error_code": "CONTRACT_ERROR"}, ensure_ascii=False))
         return 0
 
 
