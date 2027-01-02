@@ -246,7 +246,22 @@ def test_associate():
             "layer": "active",
         },
     )
-    core.add_unit(text="抽象方法论 gamma", source="abstract", uid="a3", space="abstract")
+    core.add_unit(
+        text="抽象方法论 gamma",
+        source="举一反三",
+        uid="abstract_1_test",
+        space="abstract",
+        metadata={
+            "schema": "shalou.abstract.v1",
+            "id": "abstract_1_test",
+            "source": "举一反三",
+            "base_rule_id": "rule_1",
+            "generalized_condition": "associate",
+            "generalized_action": "combine",
+            "confidence": 4.0,
+            "status": "active",
+        },
+    )
     out = core.associate("交易 策略", top_k=3)
     assert len(out) >= 1 and all(a["space"] == "associate" for a in out)
     assert core.associate("", top_k=3) == []
@@ -282,13 +297,16 @@ def test_load_narrowing():
 
     # 2) whitelist: only rule
     c1 = Shalou(storage_path=DB, persist=True, spaces=["rule"])
-    assert c1.space_stats()["rule"] == 1 and c1.space_stats()["codex"] == 0
-    assert c1.get_unit("n1") is not None and c1.get_unit("n2") is None
+    assert c1.space_stats()["rule"] == 1 and c1.space_stats()["codex"] == 3
+    assert sum(sp.size for sp in c1._spaces.values()) == 1
+    assert c1.get_unit("n1") is not None and c1.get_unit("n2") is not None
+    assert "n2" not in c1.get_space("codex").uid_to_idx
     c1.close()
 
     # 3) empty whitelist: load nothing, still writable (write-only / close-only scenario)
     c2 = Shalou(storage_path=DB, persist=True, spaces=[])
-    assert sum(c2.space_stats().values()) == 0
+    assert sum(c2.space_stats().values()) == 4
+    assert sum(sp.size for sp in c2._spaces.values()) == 0
     c2.add_unit(text="rule epsilon", source="rule", uid="n5", space="rule")
     c2.save(); c2.close()
     c3 = Shalou(storage_path=DB, persist=True)
@@ -297,13 +315,16 @@ def test_load_narrowing():
 
     # 4) skip dormant: dormant not loaded, active unaffected
     c4 = Shalou(storage_path=DB, persist=True, skip_dormant=True)
-    assert c4.space_stats()["codex"] == 2 and c4.get_unit("n4") is None
+    assert c4.space_stats()["codex"] == 3
+    assert c4.get_space("codex").size == 2
+    assert c4.get_unit("n4") is not None
     assert c4.get_unit("n3") is not None
     c4.close()
 
     # 5) narrowed load: rewriting a uid that exists in DB but is not resident
     c5 = Shalou(storage_path=DB, persist=True, spaces=["rule"])
-    assert c5.get_unit("n3") is None
+    assert c5.get_unit("n3") is not None
+    assert "n3" not in c5.get_space("codex").uid_to_idx
     c5.add_unit(text="chat gamma v2", source="chat", uid="n3", space="codex")
     _w3 = c5.get_unit("n3")
     assert _w3.access_count == 7 and abs(_w3.strength - 0.42) < 1e-9, (_w3.access_count, _w3.strength)

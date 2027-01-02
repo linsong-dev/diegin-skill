@@ -896,32 +896,33 @@ $finalMatched = 0
 $finalRule = ""
 $activeRules = "?"
 $engineError = $false
-# [TOKEN 治理 v3.9.12] 会话内快速通道：同会话 120 秒内上次裁决 allow → 跳过全量引擎
+# 会话内快速通道：同会话、同轮次且上次裁决为已验证 allow → 跳过重复引擎检查
 # （阻断安全仍由前置 override/gate 检查保障；快速通道不产出攻七建议，控制转录增量）
 $fastPathUsed = $false
 $fastPathFile = Join-Path $stateDir "pre_tool_fastpath.json"
+$fastPathRound = 0
+try {
+    if (Get-Command Get-DgenRoundLazy -ErrorAction SilentlyContinue) {
+        $fastPathRound = [int](Get-DgenRoundLazy)
+    }
+} catch {}
 if ($sessionId) {
     try {
         if (Test-Path $fastPathFile) {
             $fpv = Get-Content $fastPathFile -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($fpv -and $fpv.session_id -eq $sessionId -and $fpv.decision -eq "allow" -and -not $isA1Delivery) {
-                $fpAge = [DateTime]::Now - [DateTime]::Parse($fpv.ts)
-                if ($fpAge.TotalSeconds -lt 120) {
-                    $fastPathUsed = $true
-                    $finalDecision = "allow"
-                    $finalMatched = [int]$fpv.matched_count
-                    # [ACC-OPS-056] 快路径原先只回放 matched_count ⇒ 状态文件恒写「RULES: ?」。
-                    #   现回放 winning_rule/active_rules；缓存缺则读**共享快照**（另一个钩子写的），
-                    #   仍缺才退回 health 调用（最贵，放最后）。
-                    try {
-                        $finalRule = [string]$fpv.winning_rule
-                        $activeRules = [string]$fpv.active_rules
-                    } catch {}
-                    if ([string]::IsNullOrEmpty($activeRules) -or $activeRules -eq "?") {
-                        $activeRules = Read-RulesSnapshot
-                    }
-                    Add-NoBOMLog -Path $auditLog -Message ($time + " [HOOK:PreToolUse] FASTPATH reuse matched=" + $finalMatched + " rule=" + $finalRule + " rules=" + $activeRules)
+            if ($fpv -and $fpv.session_id -eq $sessionId -and $fpv.decision -eq "allow" -and $fpv.trust_state -eq "verified" -and [int]$fpv.round -eq $fastPathRound -and $fastPathRound -gt 0 -and -not $isA1Delivery) {
+                $fastPathUsed = $true
+                $finalDecision = "allow"
+                $finalMatched = [int]$fpv.matched_count
+                # 快路径回放 winning_rule/active_rules；缓存缺则读共享快照。
+                try {
+                    $finalRule = [string]$fpv.winning_rule
+                    $activeRules = [string]$fpv.active_rules
+                } catch {}
+                if ([string]::IsNullOrEmpty($activeRules) -or $activeRules -eq "?") {
+                    $activeRules = Read-RulesSnapshot
                 }
+                Add-NoBOMLog -Path $auditLog -Message ($time + " [HOOK:PreToolUse] FASTPATH reuse round=" + $fastPathRound + " matched=" + $finalMatched + " rule=" + $finalRule + " rules=" + $activeRules)
             }
         }
     } catch {}
@@ -961,10 +962,15 @@ try {
             $finalDecision = $checkResult.decision
             $finalMatched = $checkResult.matched_count
             $finalRule = $checkResult.winning_rule
-            # [TOKEN 治理 v3.9.12] 放行后写快速通道缓存（会话内 120 秒复用）
-            if ($sessionId -and $finalDecision -eq "allow") {
+            $trustedAllow = ($checkResult.trust_state -eq "verified" -and [string]::IsNullOrEmpty([string]$checkResult.error_code))
+            if ($finalDecision -eq "allow" -and -not $trustedAllow) {
+                $engineError = $true
+                Add-NoBOMLog -Path $auditLog -Message ($time + ' [HOOK:DGEN-ENGINE-ERROR] 契约返回未验证 allow；本次放行但不进入快速通道')
+            }
+            # 只有已验证 allow 可在同会话同轮次内复用
+            if ($sessionId -and $finalDecision -eq "allow" -and $trustedAllow -and $fastPathRound -gt 0) {
                 try {
-                    $fpw = @{session_id=$sessionId; decision=$finalDecision; matched_count=$finalMatched; winning_rule=$finalRule; ts=(Get-Date -Format "o")}
+                    $fpw = @{session_id=$sessionId; round=$fastPathRound; trust_state="verified"; decision=$finalDecision; matched_count=$finalMatched; winning_rule=$finalRule; ts=(Get-Date -Format "o")}
                     [System.IO.File]::WriteAllText($fastPathFile, ($fpw | ConvertTo-Json -Compress), $script:utf8NoBOM)
                 } catch {}
             }
@@ -988,8 +994,8 @@ try {
             # [ACC-OPS-056] 学到真值即写共享快照，并回填快路径缓存（供后续 reuse 回放）
             Write-RulesSnapshot -Rules $activeRules -Source "pre_tool"
             try {
-                if ($sessionId -and $finalDecision -eq "allow" -and -not [string]::IsNullOrEmpty($activeRules) -and $activeRules -ne "?") {
-                    $fpw2 = @{session_id=$sessionId; decision=$finalDecision; matched_count=$finalMatched; winning_rule=$finalRule; active_rules=[string]$activeRules; ts=(Get-Date -Format "o")}
+                if ($sessionId -and $finalDecision -eq "allow" -and $trustedAllow -and $fastPathRound -gt 0 -and -not [string]::IsNullOrEmpty($activeRules) -and $activeRules -ne "?") {
+                    $fpw2 = @{session_id=$sessionId; round=$fastPathRound; trust_state="verified"; decision=$finalDecision; matched_count=$finalMatched; winning_rule=$finalRule; active_rules=[string]$activeRules; ts=(Get-Date -Format "o")}
                     [System.IO.File]::WriteAllText($fastPathFile, ($fpw2 | ConvertTo-Json -Compress), $script:utf8NoBOM)
                 }
             } catch {}

@@ -20,7 +20,7 @@ def test_authority_injection_has_ten_chapters_and_p4plus():
         "10持行·律令章",
     )
 
-    assert text.startswith("[迭进·v1.3.5·十章]")
+    assert text.startswith("[迭进·v1.4.0·十章]")
     assert all(chapter in text for chapter in chapters)
     assert "律令九章" not in text
     assert text.index("P3恒常门恢复") < text.index("P4+持行强制激活")

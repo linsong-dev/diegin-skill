@@ -1,5 +1,5 @@
 ﻿# DGEN 文档唯一真源校验（薄包装 · 2026-10-06 W2）
-# 本体：%DEV_ROOT%\文档\真源校验.py ｜ 判据：三份 v1.3.5 真源（迭进=唯一开发真源；沙漏/手册=真源引用）；结构不变量，不内置指纹
+# 本体：%DEV_ROOT%\文档\真源校验.py ｜ 判据：三份 v1.4.0 真源（迭进=唯一开发真源；沙漏/手册=真源引用）；结构不变量，不内置指纹
 # 调用方：engine/diegin_cron.py 的 doc_truth 任务；engine/diegin_gate.py 的 G1·doc_truth_consistent；
 #         engine/diegin_self_check.py 的 doc_truth_consistent。
 # 编码 UTF8 BOM + 纯 CRLF（PS5.1 中文要求）。

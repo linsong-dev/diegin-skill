@@ -49,7 +49,7 @@ from evo.error_detector import ErrorDetector
 # 自述护栏（v1.3.5）：迭进当前架构=十章；早期版本不得冒充当前自述。
 # 检索注入不得把旧版自述当作当前态，自述类查询一律以权威描述为准。
 DGEN_AUTHORITY_SELF_DESC = (
-    "[迭进·v1.3.5·十章] "
+    "[迭进·v1.4.0·十章] "
     "1攻七·行知律 / 2守三·省知律 / 3一二不过三·三错锁 / "
     "4举一反三·通变门 / 5去伪存真·真伪门 / 6预策·裁决律 / "
     "7持存·恒常门 / 8止观·完形律 / 9自照镜·方向之镜 / "
@@ -76,7 +76,7 @@ DGEN_SELF_QUERY_HINTS = (
     "八元",
     "九章",
     "十章",
-    "v1.3.5",
+    "v1.4.0",
     "架构",
     "原则",
     "dgen",
@@ -1735,6 +1735,7 @@ REPAIR_BLOCK_GUARD_PREFIXES = (
     "rule_engine_edit_requires_selfcheck",  # 改引擎前须自检
     "rule_gongqi_delivery_precheck",       # 交付人读文档须带 A1_DELIVER_PRE
     "domain_high_impact_gate",            # 高风险动作不得被修复通道绕过
+    "domain_trade_broker",                # 券商/交易闸门不得被修复通道绕过
 )
 
 def _repair_channel_hit(cmd: str) -> str:
@@ -2040,7 +2041,7 @@ def pre_check(context: dict) -> dict:
         if _chat_text and len(str(_chat_text)) > 5:
             from shalou.diegin_integration import save_chat
             import threading
-            _ = threading.Thread(target=save_chat, args=(str(_chat_text)[:2000],), daemon=True).start()
+            save_chat(str(_chat_text)[:2000])
     except Exception:
         pass
 
@@ -3191,7 +3192,7 @@ if __name__ == "__main__":
             if prompt and len(prompt) > 5:
                 from shalou.diegin_integration import save_chat
                 import threading
-                _ = threading.Thread(target=save_chat, args=(prompt[:2000],), daemon=True).start()
+                save_chat(prompt[:2000])
         except Exception:
             pass
 
